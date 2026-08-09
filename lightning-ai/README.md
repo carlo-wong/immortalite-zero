@@ -84,13 +84,13 @@ After the job finishes (success or failure), scripts call `Studio().stop()` when
 
 ### Current `TRAIN` defaults
 
-Same recipe as Colab except `selfplay_workers=4` / `gate_workers=4` (Lightning T4 has 4 vCPUs; Colab is 2). Current row: resume tip **560**, restore `dirichlet_alpha` **0.30** (discard hygiene for failed alpha=0.15 tip), HOLD LR **5e-5** / sims **200** — **no new TRAIN knob**. Canary through 565; next gate: **580 vs 560**. See `TRAINING_CHANGELOG.md`.
+Same recipe as Colab except `selfplay_workers=4` / `gate_workers=4` (Lightning T4 has 4 vCPUs; Colab is 2). Current row: one-time rewind to tip **660**, **WDL off**, games **192** (concurrency **160**, steps **800**), HOLD LR **5e-5** / sims **200**. Next gate: **680 vs 660**. See `TRAINING_CHANGELOG.md`.
 
 | Key | Value |
 |-----|-------|
 | `sims` | **200** (self-play; gate stays 100) |
 | `dirichlet_alpha` / `dirichlet_epsilon` | **0.30** / **0.25** |
-| `games` | **160** |
+| `games` | **192** |
 | `train_steps` | **800** |
 | `concurrency` | **160** |
 | `selfplay_workers` / `gate_workers` | 4 / 4 |

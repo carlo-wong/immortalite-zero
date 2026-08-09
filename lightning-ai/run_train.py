@@ -40,7 +40,7 @@ TRAIN = {
     "dirichlet_alpha": 0.30,
     "dirichlet_epsilon": 0.25,
     "gate_sims": 100,  # manual gate (run_gate.py / run_train_and_gate.py) only
-    "games": 160,  # post-480 freshness experiment; train_steps stays fixed
+    "games": 192,  # post-660 freshness canary; concurrency held 160; train_steps stays 800
     "train_steps": 800,
     "concurrency": 160,
     "selfplay_workers": 4,  # Lightning T4 vCPUs; CUDA central inference auto-enables
@@ -52,9 +52,9 @@ TRAIN = {
     "value_q_ratio": 0.5,  # unused when value_target=root_q; kept for CLI compatibility
     # Equal policy/value weight (1.5 stall at 401–420; rewind 400).
     "value_coef": 1.0,
-    # Iter 661 canary: terminal WDL auxiliary loss alongside root_q.
-    "wdl_head": True,
-    "wdl_coef": 0.25,
+    # WDL canary discarded (680vs660 soft-dud); keep head/coef off.
+    "wdl_head": False,
+    "wdl_coef": 0.0,
     # Surprise 0.5 failed gate 420 vs 400 (−38 Elo); leave off.
     "policy_surprise_data_weight": 0.0,
     "gate_games": 256,
@@ -71,7 +71,7 @@ TRAIN = {
     "lr_total_iters": 10_000,
     "lr_warmup_iters": 0,
     "grad_clip": 10.0,
-    # Rewind tip 660: restore sims 200 after failed 250 canary (661–680 discarded).
+    # Rewind tip 660 after failed WDL tip; AZ mixture held (not a new knob).
     "move_temperature": 4.0,
     "move_temperature_plies": 10,
     # Match live Colab mixture (spent AZ-native; not a new knob this block).
@@ -81,6 +81,66 @@ TRAIN = {
 RESIGN_THRESHOLD = -0.90
 RESIGN_PLIES = 3
 RESIGN_MIN_MOVES = 20
+
+
+REWIND_ITER = 660
+
+
+def _apply_one_time_rewind(ckpt_dir: str, iteration: int) -> None:
+    """Backup metrics, drop rows above tip, and promote ckpt_iter_XXXX.pt to latest.pt once."""
+    import csv
+    import shutil
+
+    marker = os.path.join(ckpt_dir, f".rewind_{iteration:04d}_applied")
+    if os.path.exists(marker):
+        return
+    snapshot = os.path.join(ckpt_dir, f"ckpt_iter_{iteration:04d}.pt")
+    if not os.path.exists(snapshot):
+        raise FileNotFoundError(f"rewind checkpoint missing: {snapshot}")
+    backup_dir = os.path.join(ckpt_dir, f"_metrics_backup_pre_rewind_{iteration:04d}")
+    os.makedirs(backup_dir, exist_ok=True)
+    for name in sorted(os.listdir(ckpt_dir)):
+        if not (name.startswith("metrics") and name.endswith(".csv")):
+            continue
+        path = os.path.join(ckpt_dir, name)
+        backup = os.path.join(backup_dir, name)
+        if not os.path.exists(backup):
+            shutil.copy2(path, backup)
+        with open(path, encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle)
+            fields = reader.fieldnames
+            rows = list(reader)
+        if not fields:
+            continue
+        kept = []
+        for row in rows:
+            raw = row.get("iter", row.get("iteration", ""))
+            if raw in ("", None):
+                kept.append(row)
+                continue
+            try:
+                row_iter = int(float(raw))
+            except ValueError:
+                kept.append(row)
+                continue
+            if row_iter <= iteration:
+                kept.append(row)
+        staged = path + ".rewind.tmp"
+        with open(staged, "w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fields, lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(kept)
+        os.replace(staged, path)
+        print(f"rewind {name}: removed {len(rows) - len(kept)} row(s)")
+    latest = os.path.join(ckpt_dir, "latest.pt")
+    staged_latest = latest + ".rewind.tmp"
+    shutil.copy2(snapshot, staged_latest)
+    os.replace(staged_latest, latest)
+    with open(marker, "w", encoding="utf-8") as handle:
+        handle.write(f"rewound to {iteration}\n")
+    print(f"rewind complete: {snapshot} -> {latest}")
+
+
 
 
 def _training_span(resume_path: str, resume: bool, stop_interval: int) -> tuple[int, int, int]:
@@ -115,6 +175,7 @@ def main() -> None:
 
         preset = ["--device", "cuda", "--gpu"]
 
+        _apply_one_time_rewind(paths.ckpt_dir, REWIND_ITER)
         resume_path = os.path.join(paths.ckpt_dir, "latest.pt")
         resume_args: list[str] = []
         if TRAIN["resume"]:
@@ -131,6 +192,12 @@ def main() -> None:
             resume=bool(TRAIN["resume"]),
             wdl_head=bool(TRAIN["wdl_head"]),
         )
+
+        wdl_args: list[str] = []
+        if TRAIN["wdl_head"]:
+            wdl_args = ["--wdl-head", "--wdl-coef", str(TRAIN["wdl_coef"])]
+        else:
+            wdl_args = ["--wdl-coef", "0"]
 
         resign_args: list[str] = []
         if TRAIN["resign"]:
@@ -158,9 +225,8 @@ def main() -> None:
             "--value-target", str(TRAIN["value_target"]),
             "--value-q-ratio", str(TRAIN["value_q_ratio"]),
             "--value-coef", str(TRAIN["value_coef"]),
-            "--wdl-head",
-            "--wdl-coef", str(TRAIN["wdl_coef"]),
             "--policy-surprise-data-weight", str(TRAIN["policy_surprise_data_weight"]),
+            *wdl_args,
             *resign_args,
             "--syzygy-path", paths.tb_dir,
             "--save-every", str(TRAIN["save_every"]),
@@ -191,7 +257,7 @@ def main() -> None:
         if reset_optimizer:
             print("optimizer:  reset once (legacy checkpoint has no WDL head stamp)")
         elif resume_args:
-            print("optimizer:  resume saved state (checkpoint is WDL-stamped)")
+            print("optimizer:  resume saved Adam state")
         else:
             print("optimizer:  fresh training; no reset flag needed")
         print("SLEEP_STUDIO:", SLEEP_STUDIO)
