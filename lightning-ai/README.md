@@ -84,13 +84,13 @@ After the job finishes (success or failure), scripts call `Studio().stop()` when
 
 ### Current `TRAIN` defaults
 
-Same recipe as Colab except `selfplay_workers=4` / `gate_workers=4` (Lightning T4 has 4 vCPUs; Colab is 2). Current row: resume tip **660** after a manual rewind, **WDL off**, games **192** (concurrency **160**, steps **800**), HOLD LR **5e-5** / sims **200**. Next gate: **680 vs 660**. See `TRAINING_CHANGELOG.md`.
+Same recipe as Colab except `selfplay_workers=4` / `gate_workers=4` (Lightning T4 has 4 vCPUs; Colab is 2). Current row: resume tip **660** after a manual rewind, **WDL off**, games **160**, **LR / lr_min 7.5e-5** / sims **200**. Next gate: **680 vs 660**. See `TRAINING_CHANGELOG.md`.
 
 | Key | Value |
 |-----|-------|
 | `sims` | **200** (self-play; gate stays 100) |
 | `dirichlet_alpha` / `dirichlet_epsilon` | **0.30** / **0.25** |
-| `games` | **192** |
+| `games` | **160** |
 | `train_steps` | **800** |
 | `concurrency` | **160** |
 | `selfplay_workers` / `gate_workers` | 4 / 4 |
@@ -104,7 +104,7 @@ Same recipe as Colab except `selfplay_workers=4` / `gate_workers=4` (Lightning T
 | `gate_games` / `gate_sims` | **256** / **100** (gates stay 100) |
 | `gate_concurrency` | **256** (native gate parallelization) |
 | `gate_exploration_moves` / `gate_openings` | 0 / masters (128×2 colors) |
-| `lr` / `lr_min` | **5e-5** flat |
+| `lr` / `lr_min` | **7.5e-5** flat (tip 660 rewind; games↑ 192 discarded) |
 | Training span | auto-stops at iters 360, 380, … (multiples of 20) |
 | `RESET_OPTIMIZER` | `False` |
 

@@ -40,7 +40,7 @@ TRAIN = {
     "dirichlet_alpha": 0.30,
     "dirichlet_epsilon": 0.25,
     "gate_sims": 100,  # manual gate (run_gate.py / run_train_and_gate.py) only
-    "games": 192,  # post-660 freshness canary; concurrency held 160; train_steps stays 800
+    "games": 160,  # rewind tip 660; games↑ 192 canary discarded (soft_dud lag-40)
     "train_steps": 800,
     "concurrency": 160,
     "selfplay_workers": 4,  # Lightning T4 vCPUs; CUDA central inference auto-enables
@@ -66,8 +66,8 @@ TRAIN = {
     "save_every": 10,
     "resume": True,
     "resign": False,
-    "lr": 5e-5,
-    "lr_min": 5e-5,
+    "lr": 7.5e-5,
+    "lr_min": 7.5e-5,
     "lr_total_iters": 10_000,
     "lr_warmup_iters": 0,
     "grad_clip": 10.0,

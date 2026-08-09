@@ -58,7 +58,7 @@ Current recipe: iter **361+** — same as `lightning-ai/run_train.py` except wor
 | `replay_buffer` / `replay_window` | **200k** | tip-540 / 521–540 recipe |
 | `draw_penalty` | 1/3 | football 3-1-0 shaping |
 | `resign` | False | off |
-| `lr` / `lr_min` | **5e-5** | flat (row 541+; tip 540 rewind) |
+| `lr` / `lr_min` | **7.5e-5** | flat (row 661+; tip 660 rewind after games↑ soft_dud) |
 | `gate_games` / `gate_sims` | **256 / 100** | manual gate cell 6 only |
 | `gate_concurrency` | **256** | gate parallelization knob (native path) |
 | `gate_exploration_moves` | **0** | after masters book (no temperature) |

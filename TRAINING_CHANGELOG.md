@@ -47,9 +47,10 @@ Gates run every 20 iters vs the checkpoint **20 iters ago**. Edit only the `TRAI
 | **621** | **160** | **800** | **160** | **2**/4 | **200k** | **256 games** (Elo CI), **gate_sims=100** | **5e-5 flat** | AZ-native mixture: `random_opening_plies=1` @ probability **0.30** (no human book); hold sims **200** / LR / buffer |
 | **661**¶ | **160** | **800** | **160** | **2**/4 | **200k** | **256 games** (Elo CI), **gate_sims=100** | **5e-5 flat** | sims **200→250** — **discarded** (soft-dud: 680vs660 −15 Elo INC + lag 680vs640 INC; metrics **661–680** cleared) |
 | **661**¶¶ | **160** | **800** | **160** | **2**/4 | **200k** | **256 games** (Elo CI), **gate_sims=100** | **5e-5 flat** | WDL coef **0.25** + one-time Adam — **discarded** (soft-dud: 680vs660 **−17.66 Elo INC**, lag 680vs640 INC; metrics **661–680** cleared) |
-| **661** | **192** | **800** | **160** | **2**/4 | **200k** | **256 games** (Elo CI), **gate_sims=100** | **5e-5 flat** | manual rewind tip **660**; **WDL off**; **one TRAIN knob:** games **160→192** (concurrency held **160**; steps **800**) |
+| **661**§ | **192** | **800** | **160** | **2**/4 | **200k** | **256 games** (Elo CI), **gate_sims=100** | **5e-5 flat** | games **160→192** — **discarded** (soft_dud: 680vs660 **+28.56 Elo INC**, lag **680vs640 INC** did not clear −40; metrics **661–680** cleared) |
+| **661** | **160** | **800** | **160** | **2**/4 | **200k** | **256 games** (Elo CI), **gate_sims=100** | **7.5e-5 flat** | manual rewind tip **660**; **WDL off**; games restored **160**; **one TRAIN knob:** **LR / lr_min 5e-5→7.5e-5** |
 
-**Current row:** resume tip **660** after a **manual** rewind (`ckpt_iter_0660.pt` → `latest.pt`, metrics trimmed by you), **WDL off** (`wdl_head=False`, `wdl_coef=0`), then **one TRAIN knob:** games **160→192** with concurrency held at **160**. Hold **`sims=200`**, **`train_steps=800`**, **`c_puct=1.25`**, buffer/window **200k**, **LR 5e-5 flat**, **`dirichlet_alpha=0.30`**, **`dirichlet_epsilon=0.25`**, **`move_temperature=4`** for 10 plies, **`random_opening_plies=1`** @ probability **0.30**, **`value_coef=1.0`**, and **`policy_surprise_data_weight=0`**. Do **not** use `--reset-optimizer`. Manual gates after the block: **680 vs 660**; if INC, lag **680 vs 640**.
+**Current row:** resume tip **660** after a **manual** rewind (`ckpt_iter_0660.pt` → `latest.pt`, metrics trimmed), **WDL off**, games restored **160**, then **one TRAIN knob:** **LR / lr_min 5e-5→7.5e-5** (flat). Hold **`sims=200`**, **`train_steps=800`**, **`c_puct=1.25`**, buffer/window **200k**, **`dirichlet_alpha=0.30`**, **`dirichlet_epsilon=0.25`**, **`move_temperature=4`** for 10 plies, **`random_opening_plies=1`** @ probability **0.30**, **`value_coef=1.0`**, and **`policy_surprise_data_weight=0`**. Do **not** use `--reset-optimizer`. Manual gates after the block: **680 vs 660**; if INC, lag **680 vs 640**.
 
 Resume keeps **checkpoint net architecture** (8×96, 51 value bins). Fresh net only with a new `--checkpoint-dir`.
 
@@ -285,12 +286,19 @@ Resume keeps **checkpoint net architecture** (8×96, 51 value bins). Fresh net o
 - Attribution: sole live tip delta was `wdl_coef` 0→0.25 at sims=200 (prior sims↑ 200→250 canary already spent/rewound).
 - **Discarded:** metrics rows **661–680** cleared; tip restored to **660**; WDL turned off for the next canary.
 
-### Iter 661 — games 192 (current)
+### Iter 661§ — games 192 (discarded)
 
-- Resume tip **660** after a **manual** rewind (`ckpt_iter_0660.pt` → `latest.pt`; clear metrics above 660 yourself).
-- **WDL off** (`wdl_head=False`, `wdl_coef=0`). Do **not** pass `--reset-optimizer`.
-- **One TRAIN knob:** self-play **games 160→192** (concurrency held **160**; `train_steps` held **800**).
-- Hold sims **200** / LR **5e-5** / buffer **200k** / `c_puct=1.25` / α=0.30 / ε=0.25 / T=4 / plies=10 / mixture 1@0.30 / `root_q` / `value_coef=1.0` / surprise=0.
+- Resume tip **660**; raised self-play **games 160→192** (concurrency **160**; steps **800**; WDL off).
+- Gate **680 vs 660** soft_dud under user lag−40 rule: adjacent **+28.56 Elo INC**, lag **680 vs 640 INC** (did not PASS).
+- Train-fit in tip window worsened vs 641–660 (PL↑ / agree↓).
+- **Discarded:** metrics rows **661–680** cleared; tip restored to **660**; games restored **160**.
+
+### Iter 661 — LR 7.5e-5 (current)
+
+- Resume tip **660** after a **manual** rewind (`ckpt_iter_0660.pt` → `latest.pt`; metrics trimmed above 660).
+- **WDL off**. Games **160**. Do **not** pass `--reset-optimizer`.
+- **One TRAIN knob:** **LR / lr_min 5e-5 → 7.5e-5** (flat).
+- Hold games **160** / sims **200** / steps **800** / buffer **200k** / `c_puct=1.25` / α=0.30 / ε=0.25 / T=4 / plies=10 / mixture 1@0.30 / `root_q` / `value_coef=1.0` / surprise=0.
 - Manual gates after the block: **680 vs 660**; if INC, lag **680 vs 640**.
 
 Last updated: 2026-08-09.
