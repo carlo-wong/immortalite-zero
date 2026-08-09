@@ -83,65 +83,6 @@ RESIGN_PLIES = 3
 RESIGN_MIN_MOVES = 20
 
 
-REWIND_ITER = 660
-
-
-def _apply_one_time_rewind(ckpt_dir: str, iteration: int) -> None:
-    """Backup metrics, drop rows above tip, and promote ckpt_iter_XXXX.pt to latest.pt once."""
-    import csv
-    import shutil
-
-    marker = os.path.join(ckpt_dir, f".rewind_{iteration:04d}_applied")
-    if os.path.exists(marker):
-        return
-    snapshot = os.path.join(ckpt_dir, f"ckpt_iter_{iteration:04d}.pt")
-    if not os.path.exists(snapshot):
-        raise FileNotFoundError(f"rewind checkpoint missing: {snapshot}")
-    backup_dir = os.path.join(ckpt_dir, f"_metrics_backup_pre_rewind_{iteration:04d}")
-    os.makedirs(backup_dir, exist_ok=True)
-    for name in sorted(os.listdir(ckpt_dir)):
-        if not (name.startswith("metrics") and name.endswith(".csv")):
-            continue
-        path = os.path.join(ckpt_dir, name)
-        backup = os.path.join(backup_dir, name)
-        if not os.path.exists(backup):
-            shutil.copy2(path, backup)
-        with open(path, encoding="utf-8", newline="") as handle:
-            reader = csv.DictReader(handle)
-            fields = reader.fieldnames
-            rows = list(reader)
-        if not fields:
-            continue
-        kept = []
-        for row in rows:
-            raw = row.get("iter", row.get("iteration", ""))
-            if raw in ("", None):
-                kept.append(row)
-                continue
-            try:
-                row_iter = int(float(raw))
-            except ValueError:
-                kept.append(row)
-                continue
-            if row_iter <= iteration:
-                kept.append(row)
-        staged = path + ".rewind.tmp"
-        with open(staged, "w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=fields, lineterminator="\n")
-            writer.writeheader()
-            writer.writerows(kept)
-        os.replace(staged, path)
-        print(f"rewind {name}: removed {len(rows) - len(kept)} row(s)")
-    latest = os.path.join(ckpt_dir, "latest.pt")
-    staged_latest = latest + ".rewind.tmp"
-    shutil.copy2(snapshot, staged_latest)
-    os.replace(staged_latest, latest)
-    with open(marker, "w", encoding="utf-8") as handle:
-        handle.write(f"rewound to {iteration}\n")
-    print(f"rewind complete: {snapshot} -> {latest}")
-
-
-
 
 def _training_span(resume_path: str, resume: bool, stop_interval: int) -> tuple[int, int, int]:
     """Return (start_iter, end_iter, num_iterations). Stops after completing end_iter."""
@@ -175,7 +116,6 @@ def main() -> None:
 
         preset = ["--device", "cuda", "--gpu"]
 
-        _apply_one_time_rewind(paths.ckpt_dir, REWIND_ITER)
         resume_path = os.path.join(paths.ckpt_dir, "latest.pt")
         resume_args: list[str] = []
         if TRAIN["resume"]:

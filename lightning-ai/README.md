@@ -84,7 +84,7 @@ After the job finishes (success or failure), scripts call `Studio().stop()` when
 
 ### Current `TRAIN` defaults
 
-Same recipe as Colab except `selfplay_workers=4` / `gate_workers=4` (Lightning T4 has 4 vCPUs; Colab is 2). Current row: one-time rewind to tip **660**, **WDL off**, games **192** (concurrency **160**, steps **800**), HOLD LR **5e-5** / sims **200**. Next gate: **680 vs 660**. See `TRAINING_CHANGELOG.md`.
+Same recipe as Colab except `selfplay_workers=4` / `gate_workers=4` (Lightning T4 has 4 vCPUs; Colab is 2). Current row: resume tip **660** after a manual rewind, **WDL off**, games **192** (concurrency **160**, steps **800**), HOLD LR **5e-5** / sims **200**. Next gate: **680 vs 660**. See `TRAINING_CHANGELOG.md`.
 
 | Key | Value |
 |-----|-------|
