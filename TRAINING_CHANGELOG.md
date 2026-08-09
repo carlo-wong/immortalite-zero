@@ -283,4 +283,10 @@ Resume keeps **checkpoint net architecture** (8×96, 51 value bins). Fresh net o
 - Restore self-play **`sims=200`** (gate stays **100**). Hold games 160 / steps 800 / buffer **200k** / LR **5e-5** / `c_puct=1.25` / T=4 / plies=10 / ε=0.25 / mixture 1@0.30 / `root_q`.
 - Manual gates after the block: **680 vs 660**; if INC, lag **680 vs 640**.
 
+### WDL auxiliary head — pending isolated preflight
+
+- Proposed intervention: optional WDL head with coefficient **0.25** and a mandatory one-time optimizer reset when upgrading checkpoint 660.
+- This is **not the current 661–680 recipe**. Production remains WDL-off at the rewind-sims-200 row above unless the isolated same-GPU benchmark and disposable iteration 661 both PASS.
+- Run `scripts/wdl_preflight.py` only with a disjoint local output directory. It benchmarks the held baseline against WDL, then stages checkpoint/replay copies and runs exactly one disposable iteration without writing production checkpoints, shards, or metrics.
+
 Last updated: 2026-08-08.
