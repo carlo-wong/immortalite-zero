@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import chess
 import numpy as np
+import pytest
 import torch
 
 from engine.config import NetConfig, TrainConfig
@@ -58,11 +59,22 @@ def test_enabled_wdl_shapes_and_inference_stays_two_output() -> None:
     assert p.shape == (5, POLICY_SIZE)
     assert v.shape == (5, 11)
 
+    p_f, v_f, wdl_f = net(x, include_wdl=True)
+    assert p_f.shape == (5, POLICY_SIZE)
+    assert v_f.shape == (5, 11)
+    assert wdl_f.shape == (5, 3)
+
     p_t, v_t, wdl = net.forward_train(x)
     assert p_t.shape == (5, POLICY_SIZE)
     assert v_t.shape == (5, 11)
     assert wdl.shape == (5, 3)
     assert any(name.startswith("wdl") for name, _ in net.named_parameters())
+
+
+def test_include_wdl_requires_enabled_head() -> None:
+    net = ChessNet(_tiny_cfg(wdl_head=False))
+    with pytest.raises(ValueError, match="WDL-enabled"):
+        net(_planes(1), include_wdl=True)
 
 
 def test_eval_primary_heads_match_between_forward_and_forward_train() -> None:

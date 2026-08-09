@@ -323,23 +323,32 @@ def test_output_validation_fails_bad_metrics_and_checkpoint(tmp_path: Path) -> N
     assert result["reasons"]
 
 
-def test_notebook_exposes_optional_preflight_without_enabling_production() -> None:
+def test_notebook_keeps_isolated_preflight_and_enables_production_wdl() -> None:
     root = Path(__file__).resolve().parents[1]
     notebook_path = root / "colab" / "train.ipynb"
     notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
-    text = notebook_path.read_text(encoding="utf-8")
+    cells = ["".join(cell.get("source", [])) for cell in notebook["cells"]]
+    preflight_cells = [cell for cell in cells if "OPTIONAL DISPOSABLE WDL PREFLIGHT" in cell]
+    assert len(preflight_cells) == 1
+    preflight = preflight_cells[0]
+    assert "PREFLIGHT_DIR = '/content/wdl_preflight_660'" in preflight
+    assert "scripts/wdl_preflight.py" in preflight
+    assert '--output-dir "$PREFLIGHT_DIR"' in preflight
+    assert "Checkpoint directory is not readable" in preflight
+    assert "rerun Drive mount cell 2" in preflight
 
-    assert "OPTIONAL DISPOSABLE WDL PREFLIGHT" in text
-    assert "/content/wdl_preflight_660" in text
-    assert "scripts/wdl_preflight.py" in text
-    assert "Checkpoint directory is not readable" in text
-    assert "rerun Drive mount cell 2" in text
-    assert "--wdl-head" not in text
-    assert "--wdl-coef" not in text
     production_cells = [
-        "".join(cell.get("source", []))
-        for cell in notebook["cells"]
-        if "TRAIN = {" in "".join(cell.get("source", []))
+        cell for cell in cells if "TRAIN = {" in cell
     ]
     assert len(production_cells) == 1
-    assert "RESET_OPTIMIZER = False" in production_cells[0]
+    production = production_cells[0]
+    assert "PREFLIGHT_DIR" not in production
+    assert "'wdl_head': True" in production
+    assert "'wdl_coef': 0.25" in production
+    assert (
+        'wdl_arg = f"--wdl-head --wdl-coef {TRAIN[\'wdl_coef\']}" '
+        "if TRAIN['wdl_head'] else ''"
+    ) in production
+    assert "_needs_wdl_optimizer_reset" in production
+    assert "RESET_OPTIMIZER = _needs_wdl_optimizer_reset(" in production
+    assert "reset_opt_arg = '--reset-optimizer' if RESET_OPTIMIZER else ''" in production

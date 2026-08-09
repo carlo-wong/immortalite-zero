@@ -46,9 +46,9 @@ Gates run every 20 iters vs the checkpoint **20 iters ago**. Edit only the `TRAI
 | **561** | **160** | **800** | **160** | **2**/4 | **200k** | **256 games** (Elo CI), **gate_sims=100** | **5e-5 flat** | resume tip **560**; restore `dirichlet_alpha` **0.30** (**hygiene**, not a new knob); HOLD LR **5e-5** / sims **200** / buffer **200k**; washout canary then recovery block; next gate **580 vs 560** |
 | **621** | **160** | **800** | **160** | **2**/4 | **200k** | **256 games** (Elo CI), **gate_sims=100** | **5e-5 flat** | AZ-native mixture: `random_opening_plies=1` @ probability **0.30** (no human book); hold sims **200** / LR / buffer |
 | **661**¶ | **160** | **800** | **160** | **2**/4 | **200k** | **256 games** (Elo CI), **gate_sims=100** | **5e-5 flat** | sims **200→250** — **discarded** (soft-dud: 680vs660 −15 Elo INC + lag 680vs640 INC; metrics **661–680** cleared) |
-| **661** | **160** | **800** | **160** | **2**/4 | **200k** | **256 games** (Elo CI), **gate_sims=100** | **5e-5 flat** | rewind tip **660**; restore **sims=200**; keep mixture 1@0.30 / LR / buffer; next gates **680 vs 660** / lag **680 vs 640** |
+| **661** | **160** | **800** | **160** | **2**/4 | **200k** | **256 games** (Elo CI), **gate_sims=100** | **5e-5 flat** | rewind tip **660**; **WDL head coef 0.25 + required one-time fresh Adam** alongside `root_q`; hold sims **200** and all other live knobs |
 
-**Current row:** resume tip **660** (`latest.pt` / `ckpt_iter_0660.pt`), `value_target=root_q`, **`sims=200`**, games/steps **160/800**, **`c_puct=1.25`**, buffer/window **200k**, **LR 5e-5 flat**, **`dirichlet_alpha=0.30`**, **`dirichlet_epsilon=0.25`**, **`move_temperature=4`** for 10 plies, **`random_opening_plies=1`** @ probability **0.30**, **`value_coef=1.0`**, **`policy_surprise_data_weight=0`**. Do **not** use `--reset-optimizer`. Manual gates after the block: **680 vs 660**; if INC, lag **680 vs 640**.
+**Current row:** resume tip **660** (`latest.pt` / `ckpt_iter_0660.pt`) for the real WDL + `root_q` canary. Enable **`wdl_head=True`** and **`wdl_coef=0.25`** with the required **one-time fresh Adam** when upgrading the legacy 660 checkpoint; once `latest.pt` is WDL-stamped, reconnects preserve optimizer state. Hold **`sims=200`**, games/steps **160/800**, **`c_puct=1.25`**, buffer/window **200k**, **LR 5e-5 flat**, **`dirichlet_alpha=0.30`**, **`dirichlet_epsilon=0.25`**, **`move_temperature=4`** for 10 plies, **`random_opening_plies=1`** @ probability **0.30**, **`value_coef=1.0`**, and **`policy_surprise_data_weight=0`**. Manual gates after the block: **680 vs 660**; if INC, lag **680 vs 640**.
 
 Resume keeps **checkpoint net architecture** (8×96, 51 value bins). Fresh net only with a new `--checkpoint-dir`.
 
@@ -277,16 +277,18 @@ Resume keeps **checkpoint net architecture** (8×96, 51 value bins). Fresh net o
 - Gate **680 vs 660** soft-dud: adjacent **−14.9 Elo INC**, lag **680 vs 640 INC** (lost prior lag-PASS pattern).
 - **Discarded:** metrics rows **661–680** cleared; tip restored to **660**.
 
-### Iter 661 — rewind sims 200 (current)
+### Iter 661 — WDL + root_q canary (current)
 
 - Resume tip **660** (`latest.pt` / `ckpt_iter_0660.pt`).
-- Restore self-play **`sims=200`** (gate stays **100**). Hold games 160 / steps 800 / buffer **200k** / LR **5e-5** / `c_puct=1.25` / T=4 / plies=10 / ε=0.25 / mixture 1@0.30 / `root_q`.
+- Intervention composite: enable the terminal **WDL auxiliary head at coefficient 0.25** alongside `root_q`, plus the **required one-time fresh Adam** for the legacy non-WDL checkpoint.
+- Cloud launchers inspect `latest.pt`: legacy 660 gets `--reset-optimizer`; the first WDL-stamped save and all later reconnects resume optimizer state normally. Fresh training does not request a reset.
+- Restore self-play **`sims=200`** (gate stays **100**). Hold games 160 / steps 800 / buffer **200k** / LR **5e-5** / `c_puct=1.25` / α=0.30 / ε=0.25 / T=4 / plies=10 / mixture 1@0.30 / `value_coef=1.0` / surprise=0.
+- This is a canary, not an Elo-gain prediction.
 - Manual gates after the block: **680 vs 660**; if INC, lag **680 vs 640**.
 
-### WDL auxiliary head — pending isolated preflight
+### WDL auxiliary head — active 661 canary
 
-- Proposed intervention: optional WDL head with coefficient **0.25** and a mandatory one-time optimizer reset when upgrading checkpoint 660.
-- This is **not the current 661–680 recipe**. Production remains WDL-off at the rewind-sims-200 row above unless the isolated same-GPU benchmark and disposable iteration 661 both PASS.
-- Run `scripts/wdl_preflight.py` only with a disjoint local output directory. It benchmarks the held baseline against WDL, then stages checkpoint/replay copies and runs exactly one disposable iteration without writing production checkpoints, shards, or metrics.
+- Production iterations **661–680** now train the optional WDL head with coefficient **0.25** alongside the unchanged `root_q` target.
+- The isolated preflight remains available only before production advances past **660**. Use a disjoint local output directory; it must never write production checkpoints, shards, or metrics.
 
-Last updated: 2026-08-08.
+Last updated: 2026-08-09.

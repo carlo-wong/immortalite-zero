@@ -64,19 +64,24 @@ class ChessNet(nn.Module):
         if self.wdl_head:
             self.wdl_fc = nn.Linear(128, 3)
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Inference path: policy and value only (never computes WDL)."""
-        p, value_logits, _ = self._forward_core(x, compute_wdl=False)
-        return p, value_logits
+    def forward(
+        self, x: torch.Tensor, *, include_wdl: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor
+    ]:
+        """Return policy/value logits and, when requested, terminal WDL logits."""
+        if include_wdl and not self.wdl_head:
+            raise ValueError("include_wdl=True requires a WDL-enabled network")
+        p, value_logits, wdl_logits = self._forward_core(x, compute_wdl=include_wdl)
+        if wdl_logits is None:
+            return p, value_logits
+        return p, value_logits, wdl_logits
 
     def forward_train(
         self, x: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Training path: policy, value, and optional WDL logits when enabled."""
-        p, value_logits, wdl_logits = self._forward_core(x, compute_wdl=self.wdl_head)
-        if wdl_logits is None:
-            return p, value_logits
-        return p, value_logits, wdl_logits
+        """Compatibility wrapper for callers that want all enabled heads."""
+        return self.forward(x, include_wdl=self.wdl_head)
 
     def _forward_core(
         self, x: torch.Tensor, *, compute_wdl: bool

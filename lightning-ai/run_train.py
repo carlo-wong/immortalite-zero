@@ -52,6 +52,9 @@ TRAIN = {
     "value_q_ratio": 0.5,  # unused when value_target=root_q; kept for CLI compatibility
     # Equal policy/value weight (1.5 stall at 401–420; rewind 400).
     "value_coef": 1.0,
+    # Iter 661 canary: terminal WDL auxiliary loss alongside root_q.
+    "wdl_head": True,
+    "wdl_coef": 0.25,
     # Surprise 0.5 failed gate 420 vs 400 (−38 Elo); leave off.
     "policy_surprise_data_weight": 0.0,
     "gate_games": 256,
@@ -75,7 +78,6 @@ TRAIN = {
     "random_opening_plies": 1,
     "random_opening_probability": 0.30,
 }
-RESET_OPTIMIZER = False
 RESIGN_THRESHOLD = -0.90
 RESIGN_PLIES = 3
 RESIGN_MIN_MOVES = 20
@@ -92,6 +94,17 @@ def _training_span(resume_path: str, resume: bool, stop_interval: int) -> tuple[
     else:
         end_iter = ((start_iter // stop_interval) + 1) * stop_interval
     return start_iter, end_iter, end_iter - start_iter + 1
+
+
+def _needs_wdl_optimizer_reset(
+    resume_path: str, *, resume: bool, wdl_head: bool
+) -> bool:
+    """Return whether a resumed legacy checkpoint needs fresh Adam state."""
+    if not resume or not wdl_head or not os.path.exists(resume_path):
+        return False
+    state = torch.load(resume_path, map_location="cpu")
+    net_stamp = state.get("net") if isinstance(state, dict) else None
+    return not (isinstance(net_stamp, dict) and bool(net_stamp.get("wdl_head", False)))
 
 
 def main() -> None:
@@ -112,6 +125,11 @@ def main() -> None:
 
         start_iter, end_iter, train_iterations = _training_span(
             resume_path, TRAIN["resume"], STOP_INTERVAL,
+        )
+        reset_optimizer = _needs_wdl_optimizer_reset(
+            resume_path,
+            resume=bool(TRAIN["resume"]),
+            wdl_head=bool(TRAIN["wdl_head"]),
         )
 
         resign_args: list[str] = []
@@ -140,6 +158,8 @@ def main() -> None:
             "--value-target", str(TRAIN["value_target"]),
             "--value-q-ratio", str(TRAIN["value_q_ratio"]),
             "--value-coef", str(TRAIN["value_coef"]),
+            "--wdl-head",
+            "--wdl-coef", str(TRAIN["wdl_coef"]),
             "--policy-surprise-data-weight", str(TRAIN["policy_surprise_data_weight"]),
             *resign_args,
             "--syzygy-path", paths.tb_dir,
@@ -158,7 +178,7 @@ def main() -> None:
             "--checkpoint-dir", paths.ckpt_dir,
             *resume_args,
         ]
-        if RESET_OPTIMIZER:
+        if reset_optimizer:
             cmd.append("--reset-optimizer")
 
         print("repo:       ", paths.repo_dir)
@@ -168,6 +188,12 @@ def main() -> None:
         if TRAIN["selfplay_workers"] > 1:
             print("self-play:  central inference auto-enabled (one training-process CUDA owner)")
         print("TRAIN:      ", TRAIN)
+        if reset_optimizer:
+            print("optimizer:  reset once (legacy checkpoint has no WDL head stamp)")
+        elif resume_args:
+            print("optimizer:  resume saved state (checkpoint is WDL-stamped)")
+        else:
+            print("optimizer:  fresh training; no reset flag needed")
         print("SLEEP_STUDIO:", SLEEP_STUDIO)
         print(
             f"training span: iters {start_iter}..{end_iter} "

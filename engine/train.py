@@ -285,12 +285,11 @@ def train_step(net: ChessNet, optimizer, batch: list[Sample], device: str,
         target_pi = torch.from_numpy(np.stack([s.policy for s in batch])).to(device).float()
         target_v = torch.tensor([s.value for s in batch], dtype=torch.float32, device=device)
 
-        # Aux WDL path only when the head is present and the loss weight is
-        # active. wdl_coef==0 keeps the compiled net(planes) path and leaves
-        # the auxiliary head idle (no aux logits, zero WDL metrics).
+        # Always enter through module __call__ so torch.compile can capture the
+        # active WDL path. A zero coefficient leaves the auxiliary head idle.
         use_wdl_aux = has_wdl_head and wdl_coef_f > 0.0
         if use_wdl_aux:
-            logits, value_logits, wdl_logits = net.forward_train(planes)
+            logits, value_logits, wdl_logits = net(planes, include_wdl=True)
         else:
             logits, value_logits = net(planes)
             wdl_logits = None

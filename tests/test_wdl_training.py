@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib.util
+import json
 import math
 from pathlib import Path
 
@@ -68,9 +70,13 @@ class _FakeCompiledModule(torch.nn.Module):
         self.call_count = 0
         self.forward_train_count = 0
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self, x: torch.Tensor, *, include_wdl: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor
+    ]:
         self.call_count += 1
-        return self._orig_mod(x)
+        return self._orig_mod(x, include_wdl=include_wdl)
 
     def forward_train(
         self, x: torch.Tensor
@@ -114,7 +120,7 @@ def test_train_step_disabled_uses_call_not_forward_train() -> None:
     assert net.forward_train_count == 0
 
 
-def test_train_step_wdl_active_uses_forward_train() -> None:
+def test_train_step_wdl_active_uses_call_not_forward_train() -> None:
     inner = _tiny_net(wdl_head=True)
     net = _FakeCompiledModule(inner)
     opt = torch.optim.Adam(inner.parameters(), lr=1e-3)
@@ -125,8 +131,8 @@ def test_train_step_wdl_active_uses_forward_train() -> None:
         "cpu",
         wdl_coef=1.0,
     )
-    assert net.forward_train_count == 1
-    assert net.call_count == 0
+    assert net.call_count == 1
+    assert net.forward_train_count == 0
 
 
 def test_train_step_wdl_head_idle_at_zero_coef_uses_call() -> None:
@@ -250,17 +256,60 @@ def test_config_defaults_keep_wdl_training_off() -> None:
     assert cfg.train.wdl_coef == 0.0
 
 
-def test_colab_and_lightning_recipes_leave_wdl_disabled() -> None:
-    """Current cloud recipes must not enable the optional aux head."""
+def _load_lightning_recipe(root: Path):
+    path = root / "lightning-ai" / "run_train.py"
+    spec = importlib.util.spec_from_file_location("lightning_run_train", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_colab_and_lightning_recipes_enable_wdl_canary() -> None:
     root = Path(__file__).resolve().parents[1]
+    lightning_module = _load_lightning_recipe(root)
     lightning = (root / "lightning-ai" / "run_train.py").read_text(encoding="utf-8")
-    colab = (root / "colab" / "train.ipynb").read_text(encoding="utf-8")
-    for text in (lightning, colab):
-        assert "--wdl-head" not in text
-        assert "--wdl-coef" not in text
-    assert "wdl_head" not in lightning
-    assert "wdl_coef" not in lightning
-    # Notebook may mention Syzygy/game WDL prose; must not set train knobs.
-    assert "'wdl_head'" not in colab
-    assert '"wdl_head"' not in colab
-    assert "wdl_coef" not in colab
+    notebook = json.loads((root / "colab" / "train.ipynb").read_text(encoding="utf-8"))
+    production_cells = [
+        "".join(cell.get("source", []))
+        for cell in notebook["cells"]
+        if "TRAIN = {" in "".join(cell.get("source", []))
+    ]
+    assert len(production_cells) == 1
+    colab = production_cells[0]
+
+    assert lightning_module.TRAIN["wdl_head"] is True
+    assert lightning_module.TRAIN["wdl_coef"] == pytest.approx(0.25)
+    assert '"--wdl-head"' in lightning
+    assert '"--wdl-coef", str(TRAIN["wdl_coef"])' in lightning
+    assert "'wdl_head': True" in colab
+    assert "'wdl_coef': 0.25" in colab
+    assert (
+        'wdl_arg = f"--wdl-head --wdl-coef {TRAIN[\'wdl_coef\']}" '
+        "if TRAIN['wdl_head'] else ''"
+    ) in colab
+    assert "_needs_wdl_optimizer_reset" in colab
+    assert "RESET_OPTIMIZER = _needs_wdl_optimizer_reset(" in colab
+    assert "reset_opt_arg = '--reset-optimizer' if RESET_OPTIMIZER else ''" in colab
+
+
+def test_lightning_reset_is_checkpoint_aware(tmp_path: Path) -> None:
+    module = _load_lightning_recipe(Path(__file__).resolve().parents[1])
+    checkpoint = tmp_path / "latest.pt"
+
+    assert module._needs_wdl_optimizer_reset(
+        str(checkpoint), resume=True, wdl_head=True
+    ) is False
+
+    torch.save({"iteration": 660}, checkpoint)
+    assert module._needs_wdl_optimizer_reset(
+        str(checkpoint), resume=True, wdl_head=True
+    ) is True
+
+    torch.save({"iteration": 661, "net": {"wdl_head": True}}, checkpoint)
+    assert module._needs_wdl_optimizer_reset(
+        str(checkpoint), resume=True, wdl_head=True
+    ) is False
+    assert module._needs_wdl_optimizer_reset(
+        str(checkpoint), resume=False, wdl_head=True
+    ) is False
