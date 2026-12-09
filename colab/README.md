@@ -12,8 +12,8 @@ Step-by-step guide for the free Colab GPU workflow. Open `colab/train.ipynb` and
 - Code on GitHub: `github.com/carlo-wong/immortalite-zero` — `git push` after local changes so Colab can `git pull`.
 - **Drive first:** cell 2 mounts Drive so you can verify access before the slow install.
 - **Native extension:** cell 3 installs pinned `cmake>=3.26,<4.0` and runs `pip install -e . --no-deps` so Colab’s CUDA torch is not replaced. Training will not run without `engine._native`. See [docs/BUILD.md](../docs/BUILD.md) for wheels / troubleshooting.
-- **Existing training data:** your legacy v1 folder (`MyDrive/immortalite_zero_checkpoints`, including `ckpt_iter_0660.pt` and `syzygy345/`) stays **read-only and untouched**. v2 (`10×128` SE-Conv-GAP) writes to a clean sibling Drive folder `MyDrive/immortalite_zero_v2_checkpoints` and automatically distills `ckpt_iter_0000.pt` from legacy shards (`iters <= 660`) on first run (~3–4 min on T4).
-- **Syzygy:** cell 4 copies `syzygy345/` from `MyDrive/immortalite_zero_checkpoints/syzygy345` if present (no HTTP re-download).
+- **Existing training data:** everything stays in one Drive folder (`MyDrive/immortalite_zero_checkpoints/`) with separate subfolders: `v1/` (legacy `ckpt_iter_0660.pt` + shards, **read-only**), `v2/` (new `10×128` SE-Conv-GAP checkpoints, shards, and CSVs — auto-created by cell 2), and shared `syzygy345/` at the root. On first run, cell 5 automatically distills `v2/ckpt_iter_0000.pt` from `v1/` shards (`iters <= 660`, ~3–4 min on T4).
+- **Syzygy:** cell 4 copies `syzygy345/` from `MyDrive/immortalite_zero_checkpoints/syzygy345` (or `v1/syzygy345`) if present (no HTTP re-download).
 
 ---
 
@@ -32,7 +32,7 @@ Or: [colab.research.google.com](https://colab.research.google.com) → **File �
 | Cell | What it does |
 |------|--------------|
 | 1 | Clone repo + `git pull` |
-| 2 | Mount Drive → legacy `immortalite_zero_checkpoints` (read-only) + v2 `immortalite_zero_v2_checkpoints` |
+| 2 | Mount Drive → `immortalite_zero_checkpoints/v1` (legacy, read-only) + `immortalite_zero_checkpoints/v2` (new) |
 | 3 | Pin cmake + **build native extension** (`pip install -e . --no-deps`) |
 | 4 | Syzygy tablebases (Drive cache from legacy folder or download) |
 | 5 | **Auto-distill warm-start (once) + Train** — edit `TRAIN` dict only; auto-stops on multiples of `STOP_INTERVAL` (20, 40, …) |

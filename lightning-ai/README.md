@@ -84,7 +84,7 @@ After the job finishes (success or failure), scripts call `Studio().stop()` when
 
 ### Current `TRAIN` defaults (v2)
 
-Same recipe as Colab except `selfplay_workers=4` / `gate_workers=4` (Lightning T4 has 4 vCPUs; Colab is 2). Legacy `../results/` stays read-only (source for one-time shard distillation up to iter 660 and `ckpt_iter_0660.pt` benchmark); v2 checkpoints and shards write to sibling `../results_v2/` (override via `IMMORTALITE_ZERO_CKPT_DIR`). See `TRAINING_CHANGELOG.md`.
+Same recipe as Colab except `selfplay_workers=4` / `gate_workers=4` (Lightning T4 has 4 vCPUs; Colab is 2). Legacy files live in `../results/v1/` (read-only source for one-time shard distillation up to iter 660 and `ckpt_iter_0660.pt` benchmark; falls back to `../results/` if `v1/` does not exist); v2 checkpoints and shards write to `../results/v2/` (override via `IMMORTALITE_ZERO_CKPT_DIR`). See `TRAINING_CHANGELOG.md`.
 
 | Key | Value |
 |-----|-------|

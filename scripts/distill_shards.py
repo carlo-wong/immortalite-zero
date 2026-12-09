@@ -9,8 +9,8 @@ self-play continuation.
 
 Example:
   python scripts/distill_shards.py \
-      --shards-dir /content/drive/MyDrive/immortalite_zero_checkpoints \
-      --out-dir /content/drive/MyDrive/immortalite_zero_v2_checkpoints \
+      --shards-dir /content/drive/MyDrive/immortalite_zero_checkpoints/v1 \
+      --out-dir /content/drive/MyDrive/immortalite_zero_checkpoints/v2 \
       --blocks 10 --filters 128 --se-channels 32 \
       --policy-head conv --value-head gap \
       --max-iter 660 --max-shards 60 --epochs 2 --device cuda

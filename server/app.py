@@ -42,8 +42,10 @@ app.add_middleware(
 _cfg = Config()
 _repo_root = pathlib.Path(__file__).resolve().parent.parent
 _default_checkpoint_candidates = (
+    _repo_root / "results" / "v2" / "latest.pt",
     _repo_root / "results_v2" / "latest.pt",
-    _repo_root / "results" / "immortalite_zero_v2_checkpoints" / "latest.pt",
+    _repo_root / "results" / "immortalite_zero_checkpoints" / "v2" / "latest.pt",
+    _repo_root / "results" / "v1" / "latest.pt",
     _repo_root / "results" / "latest.pt",
     _repo_root / "checkpoints" / "latest.pt",
     _repo_root / "results" / "immortalite_zero_checkpoints" / "latest.pt",
