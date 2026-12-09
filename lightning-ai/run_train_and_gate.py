@@ -31,13 +31,12 @@ if _SCRIPT_DIR not in sys.path:
 from paths import ensure_ckpt_dir, resolve_paths, validate_syzygy
 from run_gate import run_gate_match
 from run_train import (
-    RESET_OPTIMIZER,
-    RESIGN_MIN_MOVES,
-    RESIGN_PLIES,
-    RESIGN_THRESHOLD,
     STOP_INTERVAL,
     TRAIN,
+    _needs_wdl_optimizer_reset,
     _training_span,
+    build_train_cmd,
+    maybe_distill_bootstrap,
 )
 from studio_sleep import SLEEP_STUDIO, maybe_stop_studio
 
@@ -52,14 +51,9 @@ def main() -> None:
         device = torch.cuda.get_device_name(0) if has_cuda else "CPU"
         preset = ["--device", "cuda", "--gpu"] if has_cuda else ["--device", "cpu", "--light"]
 
-        resume_path = os.path.join(paths.ckpt_dir, "latest.pt")
-        resume_args: list[str] = []
-        if TRAIN["resume"]:
-            if os.path.exists(resume_path):
-                resume_args = ["--resume", resume_path]
-            else:
-                print("WARNING: resume=True but no latest.pt — starting at iter 0")
+        maybe_distill_bootstrap(paths, TRAIN, device="cuda" if has_cuda else "cpu")
 
+        resume_path = os.path.join(paths.ckpt_dir, "latest.pt")
         start_iter, end_iter, train_iterations = _training_span(
             resume_path, TRAIN["resume"], STOP_INTERVAL,
         )
@@ -70,51 +64,17 @@ def main() -> None:
                 f"(need end_iter >= {STOP_INTERVAL})"
             )
 
-        resign_args: list[str] = []
-        if TRAIN["resign"]:
-            resign_args = [
-                "--resign-threshold", str(RESIGN_THRESHOLD),
-                "--resign-plies", str(RESIGN_PLIES),
-                "--resign-min-moves", str(RESIGN_MIN_MOVES),
-            ]
-
-        cmd = [
-            sys.executable, "-m", "engine.train",
-            "--iterations", str(train_iterations),
-            *preset,
-            "--games", str(TRAIN["games"]),
-            "--train-steps", str(TRAIN["train_steps"]),
-            "--concurrency", str(TRAIN["concurrency"]),
-            "--selfplay-workers", str(TRAIN["selfplay_workers"]),
-            "--replay-buffer", str(TRAIN["replay_buffer"]),
-            "--replay-window", str(TRAIN["replay_window"]),
-            "--sims", str(TRAIN["sims"]),
-            "--c-puct", str(TRAIN["c_puct"]),
-            "--dirichlet-alpha", str(TRAIN["dirichlet_alpha"]),
-            "--dirichlet-epsilon", str(TRAIN["dirichlet_epsilon"]),
-            "--draw-penalty", str(TRAIN["draw_penalty"]),
-            "--value-target", str(TRAIN["value_target"]),
-            "--value-q-ratio", str(TRAIN["value_q_ratio"]),
-            "--value-coef", str(TRAIN["value_coef"]),
-            "--policy-surprise-data-weight", str(TRAIN["policy_surprise_data_weight"]),
-            *resign_args,
-            "--syzygy-path", paths.tb_dir,
-            "--save-every", str(TRAIN["save_every"]),
-            "--gate-every", "0",
-            "--quick-eval-games", "0",
-            "--lr", str(TRAIN["lr"]),
-            "--lr-min", str(TRAIN["lr_min"]),
-            "--lr-total-iters", str(TRAIN["lr_total_iters"]),
-            "--lr-warmup-iters", str(TRAIN["lr_warmup_iters"]),
-            "--grad-clip", str(TRAIN["grad_clip"]),
-            "--move-temperature", str(TRAIN["move_temperature"]),
-            "--move-temperature-plies", str(TRAIN["move_temperature_plies"]),
-            "--random-opening-plies", str(TRAIN["random_opening_plies"]),
-            "--checkpoint-dir", paths.ckpt_dir,
-            *resume_args,
-        ]
-        if RESET_OPTIMIZER:
-            cmd.append("--reset-optimizer")
+        reset_optimizer = _needs_wdl_optimizer_reset(
+            resume_path, resume=bool(TRAIN["resume"]), wdl_head=bool(TRAIN["wdl_head"]),
+        )
+        cmd = build_train_cmd(
+            paths,
+            TRAIN,
+            preset=preset,
+            resume_path=resume_path,
+            train_iterations=train_iterations,
+            reset_optimizer=reset_optimizer,
+        )
 
         print("repo:       ", paths.repo_dir)
         print("checkpoints:", paths.ckpt_dir)

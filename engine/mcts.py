@@ -131,6 +131,7 @@ class _NativeMCTSAdapter:
             "gumbel_c_scale": self.cfg.gumbel_c_scale,
             "draw_contempt": self.cfg.draw_contempt,
             "claim_draw": self.cfg.claim_draw,
+            "fpu_reduction": self.cfg.fpu_reduction,
         }
 
     def run(self, board: chess.Board, simulations: int | None = None,

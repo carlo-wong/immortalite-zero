@@ -107,6 +107,8 @@ class Position {
   bool is_zeroing(Move m) const;
   bool reduces_castling_rights(Move m) const;
   bool is_irreversible(Move m) const;
+  bool can_claim_fifty_moves_with_moves(const Move* buf, int n) const;
+  bool can_claim_threefold_with_moves(const Move* buf, int n) const;
   void set_castling_from_fen_char(char c);
   char fen_piece_char(Piece p) const;
 

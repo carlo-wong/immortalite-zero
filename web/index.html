@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Immortalite One — Analysis</title>
+<title>Immortalite Zero — Analysis</title>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Noto+Sans:wght@400;600;700&display=swap" rel="stylesheet" />
@@ -498,7 +498,7 @@
     </div>
 
     <div class="panel">
-      <h1>Immortalite One</h1>
+      <h1>Immortalite Zero</h1>
 
       <div class="ceval-wrap">
         <div class="ceval">
@@ -509,7 +509,7 @@
           <span class="ceval-engine" id="cevalEngine">local net</span>
           <span id="cevalDepth" class="ceval-depth">sims 0</span>
           <div class="ceval-settings">
-            <label title="MCTS simulations">Sims <input type="text" id="sims" value="200" /></label>
+            <label title="MCTS simulations">Sims <input type="text" id="sims" value="200" max="4096" /></label>
             <button type="button" id="cevalSettingsBtn" class="ceval-gear" title="Engine settings" aria-label="Engine settings" aria-expanded="false" aria-controls="cevalSettingsPanel">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96a7.2 7.2 0 0 0-1.62-.94l-.36-2.54A.49.49 0 0 0 14 2h-4a.49.49 0 0 0-.49.42l-.36 2.54c-.58.23-1.12.54-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.64 8.48a.49.49 0 0 0 .12.61l2.03 1.58c-.04.31-.07.63-.07.94s.03.63.07.94L2.76 14.1a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.3.59.22l2.39-.96c.5.4 1.04.72 1.62.94l.36 2.54c.05.24.25.42.49.42h4c.24 0 .44-.18.49-.42l.36-2.54c.58-.22 1.12-.54 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg>
             </button>
@@ -726,7 +726,7 @@ function clampInt(n, lo, hi, fallback) {
 }
 
 function simsValue() {
-  return parseInt($("sims").value, 10) || 200;
+  return clampInt($("sims").value, 1, 4096, 200);
 }
 
 function multipvValue() {
@@ -811,7 +811,7 @@ function syncUiChrome() {
 
 function syncSimsControls(fromId) {
   const raw = fromId === "sims" ? $("sims").value : fromId === "cevalTargetSims" ? $("cevalTargetSims").value : $("cevalSimsRange").value;
-  const n = clampInt(raw, 1, 100000, simsValue());
+  const n = clampInt(raw, 1, 4096, simsValue());
   $("sims").value = String(n);
   $("cevalTargetSims").value = String(clampInt(n, 25, 800, n));
   $("cevalSimsRange").value = String(clampInt(n, 25, 800, 200));
@@ -824,7 +824,7 @@ function applyCevalSettingsFromStorage() {
   const pvLen = s && CEVAL_PV_LENS.includes(Number(s.pvLen)) ? Number(s.pvLen) : 8;
   const sims =
     s && s.simulations != null
-      ? clampInt(s.simulations, 1, 100000, simsValue())
+      ? clampInt(s.simulations, 1, 4096, simsValue())
       : simsValue();
 
   $("cevalMultipv").value = String(multipv);
@@ -2258,6 +2258,10 @@ function scheduleAnalyze() {
   analyzeTimer = setTimeout(analyze, ANALYZE_DEBOUNCE_MS);
 }
 
+function fenPrefix3(fen) {
+  return String(fen || "").trim().split(/\s+/).slice(0, 3).join(" ");
+}
+
 async function analyze() {
   if (!engineOn) return;
   if (game.isGameOver()) {
@@ -2304,7 +2308,7 @@ async function analyze() {
       if (!res.ok) throw new Error(await res.text());
       const a = await res.json();
       if (seq !== analyzeSeq || !engineOn || game.fen() !== requestFen) return;
-      if (a.fen !== requestFen) return;
+      if (fenPrefix3(a.fen) !== fenPrefix3(requestFen)) return;
 
       if (a.elapsed_ms != null) {
         lastElapsed = a.elapsed_ms;

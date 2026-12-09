@@ -50,7 +50,10 @@ engine/_native*.lib
 .ruff_cache/
 .idea/
 .vscode/
-.cursor/_nb_dump/
+.cursor/
+.cursorrules
+.cursorignore
+AGENTS.md
 *.swp
 
 # Local scratch / probe scripts
@@ -68,6 +71,7 @@ tmp_*.csv
 checkpoints/
 checkpoints_smoke/
 results/
+results_v2/
 syzygy345/
 runs/
 wandb/

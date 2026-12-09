@@ -82,30 +82,31 @@ studio limit still applies).
 
 After the job finishes (success or failure), scripts call `Studio().stop()` when `SLEEP_STUDIO=True` in `lightning-ai/studio_sleep.py` (default on), after a **5-minute delay** (`SLEEP_STUDIO_DELAY_SEC`). That ends GPU billing instead of waiting for idle auto-sleep. Set `SLEEP_STUDIO = False` if you are debugging interactively, or `SLEEP_STUDIO_DELAY_SEC = 0` to stop immediately. Requires `pip install lightning-sdk` once per studio (usually preinstalled).
 
-### Current `TRAIN` defaults
+### Current `TRAIN` defaults (v2)
 
-Same recipe as Colab except `selfplay_workers=4` / `gate_workers=4` (Lightning T4 has 4 vCPUs; Colab is 2). Current row: resume tip **660** after a manual rewind, **WDL off**, games **160**, **LR / lr_min 7.5e-5** / sims **200**. Next gate: **680 vs 660**. See `TRAINING_CHANGELOG.md`.
+Same recipe as Colab except `selfplay_workers=4` / `gate_workers=4` (Lightning T4 has 4 vCPUs; Colab is 2). Legacy `../results/` stays read-only (source for one-time shard distillation up to iter 660 and `ckpt_iter_0660.pt` benchmark); v2 checkpoints and shards write to sibling `../results_v2/` (override via `IMMORTALITE_ZERO_CKPT_DIR`). See `TRAINING_CHANGELOG.md`.
 
 | Key | Value |
 |-----|-------|
-| `sims` | **200** (self-play; gate stays 100) |
-| `dirichlet_alpha` / `dirichlet_epsilon` | **0.30** / **0.25** |
-| `games` | **160** |
-| `train_steps` | **800** |
-| `concurrency` | **160** |
+| `blocks` / `filters` / `se_channels` | **10 / 128 / 32** (SE-ResNet, 3.35M params) |
+| `policy_head` / `value_head` | **`conv`** (`8×8×73`) / **`gap`** (spatial + GAP) |
+| `sims` / `fast_sims` / `full_search_prob` | **320 / 48 / 0.35** (KataGo PCR, ~143.2 avg sims/ply; gates stay 100 fixed) |
+| `fpu_reduction` | **0.25** (relative FPU; gates keep legacy `-1.0`) |
+| `c_puct` / `dirichlet_alpha` / `dirichlet_epsilon` | **1.25** / **0.30** / **0.25** |
+| `games` / `concurrency` | **160** / **160** |
+| `train_steps` | **350** (~7.2× reuse on ~6.2k PCR samples/iter) |
 | `selfplay_workers` / `gate_workers` | 4 / 4 |
-| `value_target` | `root_q` |
-| `value_coef` | **1.0** (loss = π + v) |
-| `policy_surprise_data_weight` | **0.0** (0.5 failed; off) |
+| `value_target` / `value_q_ratio` | **`q_z`** / **0.5** (50% root Q + 50% game outcome `z`) |
+| `value_coef` / `wdl_head` / `wdl_coef` | **1.0** / `False` / **0.0** |
+| `policy_surprise_data_weight` | **0.0** |
 | `move_temperature` / `move_temperature_plies` | **4.0** / **10** (sampling only) |
-| `random_opening_plies` | **0** |
+| `random_opening_plies` / `probability` | **1** / **0.30** |
 | `resign` | off |
-| `replay_buffer` / `replay_window` | **200k** |
-| `gate_games` / `gate_sims` | **256** / **100** (gates stay 100) |
-| `gate_concurrency` | **256** (native gate parallelization) |
+| `replay_buffer` / `replay_window` | **150k** (`--allow-cold-buffer` auto-set for iters `<= 25`) |
+| `gate_games` / `gate_sims` / `gate_concurrency` | **256** / **100** / **256** |
 | `gate_exploration_moves` / `gate_openings` | 0 / masters (128×2 colors) |
-| `lr` / `lr_min` | **7.5e-5** flat (tip 660 rewind; games↑ 192 discarded) |
-| Training span | auto-stops at iters 360, 380, … (multiples of 20) |
+| `lr` / `lr_min` / `lr_total_iters` / `warmup` | **3e-4 → 1e-4** cosine / **600** / **5** |
+| Training span | auto-stops at multiples of 20 (20, 40, …) |
 | `RESET_OPTIMIZER` | `False` |
 
 ### Gating

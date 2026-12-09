@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -23,7 +24,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from engine.analyze import Analyzer
 from engine.config import Config
@@ -41,6 +42,8 @@ app.add_middleware(
 _cfg = Config()
 _repo_root = pathlib.Path(__file__).resolve().parent.parent
 _default_checkpoint_candidates = (
+    _repo_root / "results_v2" / "latest.pt",
+    _repo_root / "results" / "immortalite_zero_v2_checkpoints" / "latest.pt",
     _repo_root / "results" / "latest.pt",
     _repo_root / "checkpoints" / "latest.pt",
     _repo_root / "results" / "immortalite_zero_checkpoints" / "latest.pt",
@@ -62,13 +65,16 @@ _device = env_get(
     default="cpu",
 ) or "cpu"
 _analyzer = Analyzer(_checkpoint, _cfg, device=_device)
+_analyze_lock = threading.Lock()
+_book_lock = threading.Lock()
 
 
 class AnalyzeRequest(BaseModel):
     fen: str
-    multipv: int = 5
-    simulations: int | None = None
-    pv_len: int = 8
+    multipv: int = Field(default=5, ge=1, le=20)
+    simulations: int | None = Field(default=None, ge=1, le=4096)
+    pv_len: int = Field(default=8, ge=1, le=24)
+    moves: list[str] | None = None
 
 
 def _checkpoint_status() -> dict:
@@ -98,12 +104,30 @@ def analyze(req: AnalyzeRequest) -> dict:
     except ValueError:
         raise HTTPException(status_code=400, detail="invalid FEN")
 
+    if board.king(chess.WHITE) is None or board.king(chess.BLACK) is None:
+        raise HTTPException(status_code=400, detail="invalid FEN: missing king")
+
+    if req.moves:
+        for uci in req.moves:
+            try:
+                move = chess.Move.from_uci(uci)
+            except ValueError:
+                raise HTTPException(
+                    status_code=400, detail=f"illegal or invalid move: {uci}"
+                )
+            if move not in board.legal_moves:
+                raise HTTPException(
+                    status_code=400, detail=f"illegal or invalid move: {uci}"
+                )
+            board.push(move)
+
     sims = req.simulations if req.simulations is not None else _cfg.mcts.simulations
     pv_len = max(1, min(int(req.pv_len), 24))
     t0 = time.perf_counter()
-    analysis = _analyzer.analyze(
-        board, multipv=req.multipv, simulations=sims, pv_len=pv_len,
-    )
+    with _analyze_lock:
+        analysis = _analyzer.analyze(
+            board, multipv=req.multipv, simulations=sims, pv_len=pv_len,
+        )
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
     return {
@@ -140,54 +164,57 @@ def _load_local_book() -> dict[str, dict]:
     global _local_book
     if _local_book is not None:
         return _local_book
+    with _book_lock:
+        if _local_book is not None:
+            return _local_book
 
-    book: dict[str, dict] = {}
-    csv_path = _repo_root / "tmp" / "masters_prefix_free_top128.csv"
-    if not csv_path.is_file():
-        csv_path = _repo_root / "tmp" / "masters_prefix_free_top64.csv"
-    if not csv_path.is_file():
-        _local_book = book
-        return book
+        book: dict[str, dict] = {}
+        csv_path = _repo_root / "tmp" / "masters_prefix_free_top128.csv"
+        if not csv_path.is_file():
+            csv_path = _repo_root / "tmp" / "masters_prefix_free_top64.csv"
+        if not csv_path.is_file():
+            _local_book = book
+            return book
 
-    import csv
+        import csv
 
-    with csv_path.open(newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            try:
-                games = int(row.get("games") or 0)
-            except ValueError:
-                continue
-            pgn = (row.get("pgn") or "").strip()
-            if not pgn or games <= 0:
-                continue
-            eco = (row.get("eco") or "").strip() or None
-            name = (row.get("name") or "").strip() or None
-            tokens = [
-                t for t in pgn.replace("\n", " ").split()
-                if t
-                and not t.endswith(".")
-                and t not in {"1-0", "0-1", "1/2-1/2", "*"}
-                and not t.startswith("{")
-            ]
-            board = chess.Board()
-            for san in tokens:
+        with csv_path.open(newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                try:
+                    games = int(row.get("games") or 0)
+                except ValueError:
+                    continue
+                pgn = (row.get("pgn") or "").strip()
+                if not pgn or games <= 0:
+                    continue
+                eco = (row.get("eco") or "").strip() or None
+                name = (row.get("name") or "").strip() or None
+                tokens = [
+                    t for t in pgn.replace("\n", " ").split()
+                    if t
+                    and not t.endswith(".")
+                    and t not in {"1-0", "0-1", "1/2-1/2", "*"}
+                    and not t.startswith("{")
+                ]
+                board = chess.Board()
+                for san in tokens:
+                    key = _normalize_fen(board.fen())
+                    entry = book.setdefault(key, {"moves": {}, "openings": []})
+                    entry["moves"][san] = entry["moves"].get(san, 0) + games
+                    if eco or name:
+                        entry["openings"].append((games, eco, name))
+                    try:
+                        board.push_san(san)
+                    except ValueError:
+                        break
                 key = _normalize_fen(board.fen())
                 entry = book.setdefault(key, {"moves": {}, "openings": []})
-                entry["moves"][san] = entry["moves"].get(san, 0) + games
                 if eco or name:
                     entry["openings"].append((games, eco, name))
-                try:
-                    board.push_san(san)
-                except ValueError:
-                    break
-            key = _normalize_fen(board.fen())
-            entry = book.setdefault(key, {"moves": {}, "openings": []})
-            if eco or name:
-                entry["openings"].append((games, eco, name))
 
-    _local_book = book
-    return book
+        _local_book = book
+        return book
 
 
 def _local_explorer(fen: str) -> dict:
@@ -236,7 +263,7 @@ def explorer(
         params["ratings"] = "1600,1800,2000,2200,2500"
     url = f"{_EXPLORER_URLS[database]}?{urllib.parse.urlencode(params)}"
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "ImmortaliteOne/1.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "ImmortaliteZero/1.0"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError, OSError):

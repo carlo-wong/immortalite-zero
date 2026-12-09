@@ -30,9 +30,6 @@ def _native_session(native, simulations: int = 8):
 
 
 def test_evaluate_legal_matches_full_policy_gather(tiny_evaluator) -> None:
-    if not hasattr(tiny_evaluator, "evaluate_legal"):
-        pytest.skip("NetEvaluator.evaluate_legal has not been restored")
-
     boards = [chess.Board(), chess.Board()]
     boards[1].push_uci("e2e4")
     planes = np.stack([board_to_planes(board) for board in boards])
@@ -51,9 +48,6 @@ def test_evaluate_legal_matches_full_policy_gather(tiny_evaluator) -> None:
 
 def test_evaluate_legal_avoids_dense_policy_d2h(tiny_evaluator, monkeypatch) -> None:
     """Sparse gather must not materialize a full (N, 4672) host policy array."""
-    if not hasattr(tiny_evaluator, "evaluate_legal"):
-        pytest.skip("NetEvaluator.evaluate_legal has not been restored")
-
     board = chess.Board()
     planes = board_to_planes(board)[None, ...]
     indices = np.fromiter(legal_move_indices(board), dtype=np.int64)

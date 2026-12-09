@@ -26,7 +26,10 @@ def _softmax(x: np.ndarray) -> np.ndarray:
 
 
 class _Node:
-    __slots__ = ("prior", "children", "N", "W", "terminal_checked", "is_terminal", "terminal_value", "move")
+    __slots__ = (
+        "prior", "children", "N", "W", "eval_value",
+        "terminal_checked", "is_terminal", "terminal_value", "move",
+    )
 
     def __init__(self, prior: float, move: chess.Move | None = None):
         self.prior = prior
@@ -34,6 +37,7 @@ class _Node:
         self.children: dict[int, _Node] = {}
         self.N = 0
         self.W = 0.0
+        self.eval_value = 0.0
         self.terminal_checked = False
         self.is_terminal = False
         self.terminal_value = 0.0
@@ -136,6 +140,7 @@ class PythonMCTS:
     def _expand_from_eval(self, node: _Node, board: chess.Board,
                           logits: np.ndarray, value: float) -> float:
         """Attach children from evaluator outputs; return side-to-move value."""
+        node.eval_value = float(value)
         mapping = legal_move_indices(board)
         if not mapping:
             return float(value)
@@ -222,12 +227,15 @@ class PythonMCTS:
     def _select_child(self, node: _Node) -> tuple[int, _Node]:
         c_puct = self.cfg.c_puct
         sqrt_n = math.sqrt(node.N)
+        fpu_red = float(self.cfg.fpu_reduction)
+        use_fpu = fpu_red >= 0.0
+        fpu_q = max(-1.0, min(1.0, node.eval_value - fpu_red)) if use_fpu else 0.0
         best_score = -float("inf")
         best_idx = None
         best_child = None
         for idx, child in node.children.items():
             child_n = child.N
-            q = -child.Q  # child value is from opponent's perspective
+            q = -child.Q if child_n > 0 else fpu_q  # child value is from opponent's perspective
             u = c_puct * child.prior * sqrt_n / (1 + child_n)
             score = q + u
             if score > best_score:

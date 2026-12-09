@@ -170,6 +170,9 @@ def _net_cfg_from_module(net: ChessNet) -> NetConfig:
         filters=int(model.stem[0].out_channels),
         value_bins=int(model.value_bins),
         wdl_head=_module_has_wdl_head(model),
+        se_channels=int(getattr(model, "se_channels", 0)),
+        policy_head=str(getattr(model, "policy_head", "fc")),
+        value_head=str(getattr(model, "value_head", "fc")),
     )
 
 
@@ -1317,9 +1320,13 @@ def play_match(net_a: ChessNet, net_b: ChessNet, cfg: Config,
     match_cfg.mcts.draw_contempt = 0.0
     # Pin claim_draw so gates always match self-play search (Config default True).
     match_cfg.mcts.claim_draw = True
-    # Keep gate PUCT on the Config default so Elo ladder stays comparable when
-    # self-play retunes --c-puct (same spirit as gate_sims ≠ self-play sims).
+    # Keep gate PUCT/FPU on Config defaults so Elo ladder stays comparable when
+    # self-play retunes search hyperparameters.
     match_cfg.mcts.c_puct = MCTSConfig().c_puct
+    match_cfg.mcts.fpu_reduction = MCTSConfig().fpu_reduction
+    # Never inherit self-play Playout Cap Randomization into strength gates.
+    match_cfg.train.fast_sims = 0
+    match_cfg.train.full_search_prob = 1.0
     # No artificial ply cap — Syzygy, 50-move, threefold, etc. end games naturally.
     match_cfg.train.max_game_moves = 10_000
     # Disable resignation during strength evaluation matches
@@ -2032,6 +2039,32 @@ def main() -> None:
     parser.add_argument("--games", type=int, default=None, help="self-play games per iteration")
     parser.add_argument("--sims", type=int, default=None, help="MCTS sims/move")
     parser.add_argument(
+        "--fast-sims", type=int, default=None,
+        help="KataGo Playout Cap Randomization fast-ply sims (0=off; gates always disable)",
+    )
+    parser.add_argument(
+        "--full-search-prob", type=float, default=None,
+        help="KataGo PCR probability of full --sims search per ply in (0, 1] (default 1.0)",
+    )
+    parser.add_argument(
+        "--fpu-reduction", type=float, default=None,
+        help="MCTS FPU reduction for unvisited children (<0=legacy 0.0; >=0=parent_eval-r)",
+    )
+    parser.add_argument("--blocks", type=int, default=None, help="override ResNet tower blocks")
+    parser.add_argument("--filters", type=int, default=None, help="override ResNet trunk filters")
+    parser.add_argument(
+        "--se-channels", type=int, default=None,
+        help="Squeeze-and-Excitation bottleneck channels inside each ResBlock (0=off)",
+    )
+    parser.add_argument(
+        "--policy-head", choices=("fc", "conv"), default=None,
+        help="policy head type: legacy 'fc' or AlphaZero spatial 8x8x73 'conv'",
+    )
+    parser.add_argument(
+        "--value-head", choices=("fc", "gap"), default=None,
+        help="value head type: legacy 'fc' or spatial + global-average-pool 'gap'",
+    )
+    parser.add_argument(
         "--c-puct", type=float, default=None,
         help="MCTS PUCT exploration constant for self-play (gates keep Config default)",
     )
@@ -2196,6 +2229,22 @@ def main() -> None:
         cfg.train.selfplay_concurrency = 64
         cfg.train.train_steps_per_iteration = 400
         cfg.train.sims_per_move = 100
+    if args.blocks is not None:
+        if args.blocks <= 0:
+            raise ValueError("--blocks must be >= 1")
+        cfg.net.blocks = int(args.blocks)
+    if args.filters is not None:
+        if args.filters <= 0:
+            raise ValueError("--filters must be >= 1")
+        cfg.net.filters = int(args.filters)
+    if args.se_channels is not None:
+        if args.se_channels < 0:
+            raise ValueError("--se-channels must be >= 0")
+        cfg.net.se_channels = int(args.se_channels)
+    if args.policy_head is not None:
+        cfg.net.policy_head = str(args.policy_head)
+    if args.value_head is not None:
+        cfg.net.value_head = str(args.value_head)
     if args.games is not None:
         cfg.train.games_per_iteration = args.games
     if args.train_steps is not None:
@@ -2204,6 +2253,19 @@ def main() -> None:
         cfg.train.sims_per_move = args.sims
         # Keep analyze/UCI default aligned with training sims (gates pass sims= explicitly).
         cfg.mcts.simulations = args.sims
+    if args.fast_sims is not None:
+        if args.fast_sims < 0:
+            raise ValueError("--fast-sims must be >= 0")
+        cfg.train.fast_sims = int(args.fast_sims)
+    if args.full_search_prob is not None:
+        prob = float(args.full_search_prob)
+        if not 0.0 <= prob <= 1.0:
+            raise ValueError("--full-search-prob must be in [0, 1]")
+        cfg.train.full_search_prob = prob
+    if cfg.train.fast_sims > 0 and cfg.train.full_search_prob <= 0.0:
+        raise ValueError("--full-search-prob must be > 0 when --fast-sims > 0")
+    if args.fpu_reduction is not None:
+        cfg.mcts.fpu_reduction = float(args.fpu_reduction)
     if args.c_puct is not None:
         if float(args.c_puct) <= 0.0:
             raise ValueError("--c-puct must be > 0")
@@ -2337,13 +2399,17 @@ def main() -> None:
         raise ValueError(
             "--wdl-coef > 0 requires --wdl-head or a WDL-stamped checkpoint"
         )
-    # Banner after resume restore so wdl_head/wdl_coef match actual training.
+    # Banner after resume restore so wdl_head/wdl_coef/net match actual training.
     print(
         "config: "
+        f"net={cfg.net.blocks}x{cfg.net.filters}"
+        f"(se={cfg.net.se_channels},p={cfg.net.policy_head},v={cfg.net.value_head}) "
         f"games={cfg.train.games_per_iteration} "
         f"steps={cfg.train.train_steps_per_iteration} "
         f"sims={cfg.mcts.simulations} "
+        f"fast_sims={cfg.train.fast_sims}@{cfg.train.full_search_prob:.2f} "
         f"c_puct={cfg.mcts.c_puct:.3f} "
+        f"fpu_reduction={cfg.mcts.fpu_reduction:.2f} "
         f"dirichlet_alpha={cfg.mcts.dirichlet_alpha:.3f} "
         f"dirichlet_epsilon={cfg.mcts.dirichlet_epsilon:.3f} "
         f"concurrency={cfg.train.selfplay_concurrency} "
@@ -2485,11 +2551,21 @@ def main() -> None:
                 for s in samples:
                     s.source_iter = it
 
+            pcr_active = (
+                int(cfg.train.fast_sims) > 0
+                and float(cfg.train.full_search_prob) < 1.0
+            )
+
             def _on_game(game: GameResult) -> None:
                 nonlocal new_samples
                 _tag_source_iter(game.samples)
-                # Keep ply-length metrics on raw game samples; expand only for train data.
-                game_lengths.append(len(game.samples))
+                # Keep ply-length metrics on played plies (PCR only records full-search plies).
+                game_len = (
+                    max(0, len(game.moves) - game.opening_prefix_plies)
+                    if pcr_active
+                    else len(game.samples)
+                )
+                game_lengths.append(game_len)
                 train_samples = expand_samples_by_policy_surprise(
                     game.samples, cfg.train.policy_surprise_data_weight,
                 )

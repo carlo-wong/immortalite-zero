@@ -103,8 +103,8 @@ class Analyzer:
     def analyze(self, board: chess.Board, multipv: int = 5,
                 simulations: int | None = None, pv_len: int = 8) -> Analysis:
         if board.is_game_over(claim_draw=self.cfg.mcts.claim_draw):
-            return Analysis(board.fen(), value_to_cp(self.mcts._terminal_value(board)),
-                            0.0, None, [])
+            tv = self.mcts._terminal_value(board)
+            return Analysis(board.fen(), value_to_cp(tv), (tv + 1.0) / 2.0, None, [])
 
         result = self.mcts.run(board, simulations=simulations, add_noise=False)
         order = np.argsort(-result.visits)  # most-visited first
@@ -122,7 +122,7 @@ class Analyzer:
                 [m.uci() for m in pv], n, visit_pct,
             ))
 
-        best_q = float(result.q_values.max())
+        best_q = float(result.q_values[order[0]]) if len(order) else float(result.root_value)
         best_move = result.best_move()
 
         return Analysis(

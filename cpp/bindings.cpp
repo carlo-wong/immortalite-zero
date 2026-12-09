@@ -48,6 +48,7 @@ immortalite::MctsConfig config_from_dict(const py::dict& d) {
   get_f("gumbel_c_scale", cfg.gumbel_c_scale);
   get_f("draw_contempt", cfg.draw_contempt);
   get_b("claim_draw", cfg.claim_draw);
+  get_f("fpu_reduction", cfg.fpu_reduction);
   return cfg;
 }
 
@@ -97,18 +98,17 @@ py::array_t<float> fill_planes_fen(const std::string& fen,
                                    const std::optional<std::vector<std::string>>& moves) {
   immortalite::init_attack_tables();
   immortalite::init_zobrist();
-  immortalite::Position pos;
-  if (!pos.set_fen(fen)) throw std::invalid_argument("invalid FEN");
-  if (moves) {
-    if (!pos.apply_uci_list(*moves)) throw std::invalid_argument("illegal move in history");
-  }
   py::array_t<float> arr({immortalite::NUM_INPUT_PLANES, 8, 8});
-  auto buf = arr.mutable_unchecked<3>();
-  std::vector<float> tmp(static_cast<size_t>(immortalite::NUM_INPUT_PLANES * 64));
-  immortalite::fill_planes(pos, tmp.data());
-  for (int p = 0; p < immortalite::NUM_INPUT_PLANES; ++p)
-    for (int r = 0; r < 8; ++r)
-      for (int f = 0; f < 8; ++f) buf(p, r, f) = tmp[static_cast<size_t>((p * 8 + r) * 8 + f)];
+  float* dst = arr.mutable_data();
+  {
+    py::gil_scoped_release release;
+    immortalite::Position pos;
+    if (!pos.set_fen(fen)) throw std::invalid_argument("invalid FEN");
+    if (moves) {
+      if (!pos.apply_uci_list(*moves)) throw std::invalid_argument("illegal move in history");
+    }
+    immortalite::fill_planes(pos, dst);
+  }
   return arr;
 }
 
@@ -180,17 +180,16 @@ class PyMctsSession {
   }
 
   py::array_t<float> positions_needing_eval() {
-    std::vector<float> tmp(static_cast<size_t>(immortalite::NUM_INPUT_PLANES * 64));
-    int n = session_->positions_needing_eval(tmp.data(), 1);
+    py::array_t<float> arr({1, immortalite::NUM_INPUT_PLANES, 8, 8});
+    float* dst = arr.mutable_data();
+    int n = 0;
+    {
+      py::gil_scoped_release release;
+      n = session_->positions_needing_eval(dst, 1);
+    }
     if (n <= 0) {
       return py::array_t<float>(std::vector<py::ssize_t>{0, immortalite::NUM_INPUT_PLANES, 8, 8});
     }
-    py::array_t<float> arr({1, immortalite::NUM_INPUT_PLANES, 8, 8});
-    auto buf = arr.mutable_unchecked<4>();
-    for (int p = 0; p < immortalite::NUM_INPUT_PLANES; ++p)
-      for (int r = 0; r < 8; ++r)
-        for (int f = 0; f < 8; ++f)
-          buf(0, p, r, f) = tmp[static_cast<size_t>((p * 8 + r) * 8 + f)];
     return arr;
   }
 
@@ -203,8 +202,13 @@ class PyMctsSession {
     if (row < 0 || row >= out.shape(0)) {
       throw std::invalid_argument("row must be within out's first dimension");
     }
-    auto buffer = out.mutable_unchecked<4>();
-    return session_->positions_needing_eval(&buffer(row, 0, 0, 0), 1) > 0;
+    float* dst = &out.mutable_unchecked<4>()(row, 0, 0, 0);
+    bool has_pos = false;
+    {
+      py::gil_scoped_release release;
+      has_pos = session_->positions_needing_eval(dst, 1) > 0;
+    }
+    return has_pos;
   }
 
   py::array_t<int> pending_legal_indices() const {
@@ -218,32 +222,33 @@ class PyMctsSession {
 
   void apply_eval(py::array_t<float, py::array::c_style | py::array::forcecast> logits,
                   py::array_t<float, py::array::c_style | py::array::forcecast> values) {
-    auto l = logits.unchecked();
-    auto v = values.unchecked();
-    if (l.ndim() != 2 || l.shape(1) != immortalite::POLICY_SIZE) {
+    if (logits.ndim() != 2 || logits.shape(1) != immortalite::POLICY_SIZE) {
       throw std::invalid_argument("logits must have shape (N, 4672)");
     }
-    if (v.ndim() != 1 || v.shape(0) != l.shape(0)) {
+    if (values.ndim() != 1 || values.shape(0) != logits.shape(0)) {
       throw std::invalid_argument("values must have shape (N,)");
     }
-    int n = static_cast<int>(l.shape(0));
+    int n = static_cast<int>(logits.shape(0));
     if (n < 1) return;
-    std::vector<float> lbuf(static_cast<size_t>(n * immortalite::POLICY_SIZE));
-    std::vector<float> vbuf(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i) {
-      vbuf[static_cast<size_t>(i)] = v(i);
-      for (int j = 0; j < immortalite::POLICY_SIZE; ++j)
-        lbuf[static_cast<size_t>(i * immortalite::POLICY_SIZE + j)] = l(i, j);
+    const float* lptr = logits.data();
+    const float* vptr = values.data();
+    {
+      py::gil_scoped_release release;
+      session_->apply_eval(lptr, vptr, n);
     }
-    session_->apply_eval(lbuf.data(), vbuf.data(), n);
   }
 
-  void apply_eval_legal(py::array_t<float, py::array::c_style> legal_logits, float value) {
+  void apply_eval_legal(py::array_t<float, py::array::c_style | py::array::forcecast> legal_logits,
+                        float value) {
     if (legal_logits.ndim() != 1) {
       throw std::invalid_argument("legal_logits must be a one-dimensional float32 array");
     }
-    session_->apply_eval_legal(legal_logits.data(), static_cast<int>(legal_logits.shape(0)),
-                               value);
+    const float* ptr = legal_logits.data();
+    const int cnt = static_cast<int>(legal_logits.shape(0));
+    {
+      py::gil_scoped_release release;
+      session_->apply_eval_legal(ptr, cnt, value);
+    }
   }
 
   py::dict result() const {
@@ -317,7 +322,10 @@ class PyGameActorBatch {
       if (value < 0 || value > 3) throw std::invalid_argument("invalid tablebase outcome");
       values.push_back(static_cast<immortalite::TablebaseOutcome>(value));
     }
-    batch_.apply_tablebase(actor_ids, values);
+    {
+      py::gil_scoped_release release;
+      batch_.apply_tablebase(actor_ids, values);
+    }
   }
 
   py::tuple positions_needing_eval(py::object out = py::none()) {
@@ -337,7 +345,13 @@ class PyGameActorBatch {
       }
     }
     std::vector<int> ids;
-    const int n = batch_.positions_needing_eval(target.mutable_data(), static_cast<int>(target.shape(0)), ids);
+    float* dst = target.mutable_data();
+    const int cap = static_cast<int>(target.shape(0));
+    int n = 0;
+    {
+      py::gil_scoped_release release;
+      n = batch_.positions_needing_eval(dst, cap, ids);
+    }
     py::array_t<int> actor_ids(static_cast<py::ssize_t>(ids.size()));
     if (!ids.empty()) std::memcpy(actor_ids.mutable_data(), ids.data(), ids.size() * sizeof(int));
     py::array planes = target[py::make_tuple(py::slice(0, n, 1), py::ellipsis())];
@@ -370,7 +384,13 @@ class PyGameActorBatch {
         values.ndim() != 1 || ids.shape(0) != logits.shape(0) || ids.shape(0) != values.shape(0))
       throw std::invalid_argument("invalid eval batch shapes");
     std::vector<int> actor_ids(ids.data(), ids.data() + ids.shape(0));
-    batch_.apply_eval(actor_ids, logits.data(), values.data(), static_cast<int>(ids.shape(0)));
+    const float* lptr = logits.data();
+    const float* vptr = values.data();
+    const int n = static_cast<int>(ids.shape(0));
+    {
+      py::gil_scoped_release release;
+      batch_.apply_eval(actor_ids, lptr, vptr, n);
+    }
   }
 
   void apply_eval_legal(py::array_t<int, py::array::c_style | py::array::forcecast> ids,
@@ -385,8 +405,14 @@ class PyGameActorBatch {
       throw std::invalid_argument("legal offsets must span legal logits");
     }
     std::vector<int> actor_ids(ids.data(), ids.data() + ids.shape(0));
-    batch_.apply_eval_legal(actor_ids, logits.data(), offsets.data(), values.data(),
-                            static_cast<int>(ids.shape(0)));
+    const float* lptr = logits.data();
+    const int* optr = offsets.data();
+    const float* vptr = values.data();
+    const int n = static_cast<int>(ids.shape(0));
+    {
+      py::gil_scoped_release release;
+      batch_.apply_eval_legal(actor_ids, lptr, optr, vptr, n);
+    }
   }
 
   py::dict take_completed() {
@@ -447,6 +473,7 @@ class PyGameActorBatch {
     get_i("move_temperature_plies", cfg.move_temperature_plies); get_i("exploration_moves", cfg.exploration_moves);
     get_i("tb_max_pieces", cfg.tb_max_pieces); get_f("fast_mate_bonus", cfg.fast_mate_bonus);
     get_b("add_noise", cfg.add_noise);
+    get_i("fast_sims", cfg.fast_sims); get_f("full_search_prob", cfg.full_search_prob);
     return cfg;
   }
 
@@ -456,7 +483,7 @@ class PyGameActorBatch {
 }  // namespace
 
 PYBIND11_MODULE(_native, m) {
-  m.doc() = "Immortalite One native core (board, encoding, MCTS)";
+  m.doc() = "Immortalite Zero native core (board, encoding, MCTS)";
   m.attr("ENCODING_VERSION") = immortalite::ENCODING_VERSION;
   m.attr("NUM_INPUT_PLANES") = immortalite::NUM_INPUT_PLANES;
   m.attr("POLICY_SIZE") = immortalite::POLICY_SIZE;

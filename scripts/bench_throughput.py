@@ -58,10 +58,22 @@ def _git_sha() -> str:
 
 
 def _checkpoint_net_config(
-    checkpoint: Path | None, blocks: int, filters: int
+    checkpoint: Path | None,
+    blocks: int,
+    filters: int,
+    *,
+    se_channels: int = 0,
+    policy_head: str = "fc",
+    value_head: str = "fc",
 ) -> NetConfig:
     if checkpoint is None:
-        return NetConfig(blocks=blocks, filters=filters)
+        return NetConfig(
+            blocks=blocks,
+            filters=filters,
+            se_channels=se_channels,
+            policy_head=policy_head,
+            value_head=value_head,
+        )
     state = torch.load(checkpoint, map_location="cpu")
     if isinstance(state, dict):
         checkpoint_encoding = int(state.get("encoding_version", 1))
@@ -72,7 +84,13 @@ def _checkpoint_net_config(
             )
     if isinstance(state, dict) and "net" in state:
         return NetConfig(**state["net"])
-    return NetConfig(blocks=blocks, filters=filters)
+    return NetConfig(
+        blocks=blocks,
+        filters=filters,
+        se_channels=se_channels,
+        policy_head=policy_head,
+        value_head=value_head,
+    )
 
 
 def _worker_init(
@@ -133,10 +151,14 @@ def _worker_run(payload: dict[str, Any]) -> dict[str, Any]:
     cfg.mcts.simulations = payload["simulations"]
     cfg.mcts.draw_contempt = 1 / 3
     cfg.mcts.claim_draw = True
+    cfg.mcts.fpu_reduction = float(payload.get("fpu_reduction", -1.0))
     cfg.train.sims_per_move = payload["simulations"]
+    cfg.train.fast_sims = int(payload.get("fast_sims", 0))
+    cfg.train.full_search_prob = float(payload.get("full_search_prob", 1.0))
     cfg.train.max_game_moves = payload["max_moves"]
     cfg.train.draw_penalty = 1 / 3
-    cfg.train.value_target = "root_q"
+    cfg.train.value_target = str(payload.get("value_target", "root_q"))
+    cfg.train.value_q_ratio = float(payload.get("value_q_ratio", 0.5))
     cfg.train.resign_threshold = -1.1
     cfg.train.resign_plies = 0
     cfg.train.move_temperature = 4.0
@@ -175,7 +197,7 @@ def _worker_run(payload: dict[str, Any]) -> dict[str, Any]:
         "cpu_seconds": time.process_time() - cpu_started,
         "max_rss_kib": max_rss_kib,
         "games": len(games),
-        "plies": sum(len(game.samples) for game in games),
+        "plies": sum(len(game.moves) for game in games),
         "samples": sum(len(game.samples) for game in games),
         "terminations": dict(terminations),
         "fingerprint": _fingerprint(games) if payload["fingerprint"] else None,
@@ -271,6 +293,11 @@ def _run_trial(
     deterministic: bool,
     seed: int,
     resource_interval: float,
+    fast_sims: int = 0,
+    full_search_prob: float = 1.0,
+    fpu_reduction: float = -1.0,
+    value_target: str = "root_q",
+    value_q_ratio: float = 0.5,
 ) -> dict[str, Any]:
     game_counts = _split(games, workers)
     concurrency_counts = _split(concurrency, workers)
@@ -279,6 +306,11 @@ def _run_trial(
             "games": game_counts[i],
             "concurrency": min(game_counts[i], max(1, concurrency_counts[i])),
             "simulations": simulations,
+            "fast_sims": fast_sims,
+            "full_search_prob": full_search_prob,
+            "fpu_reduction": fpu_reduction,
+            "value_target": value_target,
+            "value_q_ratio": value_q_ratio,
             "max_moves": max_moves,
             "net_cfg": vars(net_cfg),
             "profile": profile,
@@ -415,10 +447,14 @@ def _central_config(args: argparse.Namespace, net_cfg: NetConfig) -> Config:
     cfg.mcts.simulations = args.sims
     cfg.mcts.draw_contempt = 1 / 3
     cfg.mcts.claim_draw = True
+    cfg.mcts.fpu_reduction = float(args.fpu_reduction)
     cfg.train.sims_per_move = args.sims
+    cfg.train.fast_sims = int(args.fast_sims)
+    cfg.train.full_search_prob = float(args.full_search_prob)
     cfg.train.max_game_moves = args.max_moves
     cfg.train.draw_penalty = 1 / 3
-    cfg.train.value_target = "root_q"
+    cfg.train.value_target = str(args.value_target)
+    cfg.train.value_q_ratio = float(args.value_q_ratio)
     cfg.train.resign_threshold = -1.1
     cfg.train.resign_plies = 0
     cfg.train.move_temperature = 4.0
@@ -504,10 +540,14 @@ def _recipe(
     return {
         "network": vars(net_cfg),
         "simulations": args.sims,
+        "fast_sims": args.fast_sims,
+        "full_search_prob": args.full_search_prob,
+        "fpu_reduction": args.fpu_reduction,
         "games": args.games,
         "workers": workers,
         "total_concurrency": concurrency,
-        "value_target": "root_q",
+        "value_target": args.value_target,
+        "value_q_ratio": args.value_q_ratio,
         "move_temperature": 4.0,
         "move_temperature_plies": 10,
         "claim_draw": True,
@@ -557,6 +597,9 @@ def _run_a0(
             simulations=args.sims, max_moves=args.max_moves, net_cfg=net_cfg,
             profile=profile, deterministic=True, seed=seed,
             resource_interval=args.resource_interval,
+            fast_sims=args.fast_sims, full_search_prob=args.full_search_prob,
+            fpu_reduction=args.fpu_reduction, value_target=args.value_target,
+            value_q_ratio=args.value_q_ratio,
         )
     try:
         # Warm each mode at the measured shape so lazy compilation, allocator
@@ -627,6 +670,11 @@ def main() -> None:
     parser.add_argument("--concurrency", default="32,64,96,128")
     parser.add_argument("--games", type=int, default=128)
     parser.add_argument("--sims", type=int, default=150)
+    parser.add_argument("--fast-sims", type=int, default=0)
+    parser.add_argument("--full-search-prob", type=float, default=1.0)
+    parser.add_argument("--fpu-reduction", type=float, default=-1.0)
+    parser.add_argument("--value-target", choices=("outcome", "root_q", "q_z"), default="root_q")
+    parser.add_argument("--value-q-ratio", type=float, default=0.5)
     parser.add_argument("--max-moves", type=int, default=200)
     parser.add_argument("--cold-observations", type=int, default=1)
     parser.add_argument("--warmups", type=int, default=1)
@@ -636,6 +684,9 @@ def main() -> None:
     parser.add_argument("--resource-interval", type=float, default=0.5)
     parser.add_argument("--net-blocks", type=int, default=8)
     parser.add_argument("--net-filters", type=int, default=96)
+    parser.add_argument("--se-channels", type=int, default=0)
+    parser.add_argument("--policy-head", choices=("fc", "conv"), default="fc")
+    parser.add_argument("--value-head", choices=("fc", "gap"), default="fc")
     parser.add_argument("--no-compile", action="store_true")
     parser.add_argument(
         "--central-inference", choices=("auto", "on", "off"), default="auto",
@@ -664,7 +715,14 @@ def main() -> None:
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         parser.error("CUDA device requested but torch.cuda.is_available() is false")
 
-    net_cfg = _checkpoint_net_config(args.checkpoint, args.net_blocks, args.net_filters)
+    net_cfg = _checkpoint_net_config(
+        args.checkpoint,
+        args.net_blocks,
+        args.net_filters,
+        se_channels=args.se_channels,
+        policy_head=args.policy_head,
+        value_head=args.value_head,
+    )
     environment = _environment()
     a0_passed = True
     if args.a0 or args.a0_only:
@@ -698,6 +756,9 @@ def main() -> None:
                     simulations=args.sims, max_moves=args.max_moves, net_cfg=net_cfg,
                     profile=True, deterministic=False, seed=seed,
                     resource_interval=args.resource_interval,
+                    fast_sims=args.fast_sims, full_search_prob=args.full_search_prob,
+                    fpu_reduction=args.fpu_reduction, value_target=args.value_target,
+                    value_q_ratio=args.value_q_ratio,
                 )
             try:
                 for cold in range(args.cold_observations):

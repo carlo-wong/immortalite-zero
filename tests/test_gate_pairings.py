@@ -5,9 +5,11 @@ from __future__ import annotations
 import csv
 from pathlib import Path
 
+from engine.sprt import sprt_elo
 from engine.train import (
     GATE_CSV_COLUMNS,
     GATE_CSV_HEADER,
+    _elo_ci_verdict,
     _log_gate_metrics,
     _pairing_field_values,
     _pairing_stats,
@@ -129,11 +131,7 @@ def test_log_gate_metrics_writes_pairing_columns(tmp_path: Path) -> None:
     assert rows[0]["pair_losses"] == "0"
     assert rows[0]["pair_winrate"] == "1.000000"
     assert rows[0]["wins"] == "1"
-    assert rows[0]["verdict"] == "PASS" or rows[0]["verdict"] in {
-        "PASS",
-        "INCONCLUSIVE",
-        "FAIL",
-    }
+    assert rows[0]["verdict"] == _elo_ci_verdict(*sprt_elo(1, 1, 0)[1:3])
 
 
 def test_backfill_uses_trailing_openings_block(tmp_path: Path) -> None:

@@ -13,10 +13,11 @@ class LightningPaths:
     repo_dir: str
     ckpt_dir: str
     tb_dir: str
+    legacy_ckpt_dir: str = ""
 
 
 def resolve_paths() -> LightningPaths:
-    """Repo is immortalite-zero; existing sibling results/ and syzygy345/ stay put."""
+    """Repo is immortalite-zero; legacy results/ stays read-only, v2 writes to results_v2/."""
     script_dir = os.path.dirname(os.path.abspath(__file__))
     candidate = os.path.abspath(os.path.join(script_dir, ".."))
     if os.path.isdir(os.path.join(candidate, "engine")):
@@ -34,10 +35,13 @@ def resolve_paths() -> LightningPaths:
             )
 
     parent = os.path.dirname(repo_dir)
+    legacy_ckpt_dir = os.path.join(parent, "results")
+    ckpt_dir = os.environ.get("IMMORTALITE_ZERO_CKPT_DIR") or os.path.join(parent, "results_v2")
     return LightningPaths(
         repo_dir=repo_dir,
-        ckpt_dir=os.path.join(parent, "results"),
+        ckpt_dir=ckpt_dir,
         tb_dir=os.path.join(parent, "syzygy345"),
+        legacy_ckpt_dir=legacy_ckpt_dir,
     )
 
 

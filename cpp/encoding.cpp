@@ -175,7 +175,7 @@ Move index_to_move(const Position& pos, int index) {
   }
 
   Move buf[256];
-  int n = generate_legal_moves(pos, buf, 256);
+  int n = std::min(generate_legal_moves(pos, buf, 256), 256);
   for (int i = 0; i < n; ++i) {
     if (buf[i].from() == from_sq && buf[i].to() == to_sq) {
       if (promotion == NO_PIECE_TYPE) {

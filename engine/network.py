@@ -15,18 +15,40 @@ from .encoding import NUM_INPUT_PLANES, POLICY_SIZE, board_to_planes, fill_plane
 from .profile import ProfileCounters
 
 
+class SEBlock(nn.Module):
+    """KataGo/Lc0-style Squeeze-and-Excitation (channel scale + bias)."""
+
+    def __init__(self, filters: int, se_channels: int):
+        super().__init__()
+        self.fc1 = nn.Linear(filters, se_channels)
+        self.fc2 = nn.Linear(se_channels, 2 * filters)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Mean over spatial dims (8x8); fixed shape, CUDA-graph safe.
+        s = x.mean(dim=(2, 3))
+        s = self.fc2(F.relu(self.fc1(s)))
+        scale, bias = s.chunk(2, dim=1)
+        return (
+            x * torch.sigmoid(scale).unsqueeze(-1).unsqueeze(-1)
+            + bias.unsqueeze(-1).unsqueeze(-1)
+        )
+
+
 class ResidualBlock(nn.Module):
-    def __init__(self, filters: int):
+    def __init__(self, filters: int, se_channels: int = 0):
         super().__init__()
         self.conv1 = nn.Conv2d(filters, filters, 3, padding=1, bias=False)
         self.bn1 = nn.BatchNorm2d(filters)
         self.conv2 = nn.Conv2d(filters, filters, 3, padding=1, bias=False)
         self.bn2 = nn.BatchNorm2d(filters)
+        self.se = SEBlock(filters, se_channels) if se_channels > 0 else None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         residual = x
         x = F.relu(self.bn1(self.conv1(x)))
         x = self.bn2(self.conv2(x))
+        if self.se is not None:
+            x = self.se(x)
         return F.relu(x + residual)
 
 
@@ -34,28 +56,50 @@ class ChessNet(nn.Module):
     def __init__(self, cfg: NetConfig | None = None):
         super().__init__()
         cfg = cfg or NetConfig()
+        if cfg.policy_head not in ("fc", "conv"):
+            raise ValueError(f"unsupported policy_head: {cfg.policy_head!r}")
+        if cfg.value_head not in ("fc", "gap"):
+            raise ValueError(f"unsupported value_head: {cfg.value_head!r}")
+        if int(cfg.se_channels) < 0:
+            raise ValueError(f"se_channels must be >= 0, got {cfg.se_channels}")
+
         f = cfg.filters
         self.value_bins = cfg.value_bins
         self.wdl_head = bool(cfg.wdl_head)
+        self.se_channels = int(cfg.se_channels)
+        self.policy_head = str(cfg.policy_head)
+        self.value_head = str(cfg.value_head)
 
         self.stem = nn.Sequential(
             nn.Conv2d(NUM_INPUT_PLANES, f, 3, padding=1, bias=False),
             nn.BatchNorm2d(f),
             nn.ReLU(inplace=True),
         )
-        self.tower = nn.Sequential(*[ResidualBlock(f) for _ in range(cfg.blocks)])
-
-        # Policy head.
-        self.policy_conv = nn.Sequential(
-            nn.Conv2d(f, 32, 1, bias=False), nn.BatchNorm2d(32), nn.ReLU(inplace=True)
+        self.tower = nn.Sequential(
+            *[ResidualBlock(f, se_channels=self.se_channels) for _ in range(cfg.blocks)]
         )
-        self.policy_fc = nn.Linear(32 * 8 * 8, POLICY_SIZE)
 
-        # Value head.
+        # Policy head: legacy FC or AlphaZero spatial 8x8x73 conv head.
+        if self.policy_head == "conv":
+            self.policy_conv = nn.Sequential(
+                nn.Conv2d(f, f, 3, padding=1, bias=False),
+                nn.BatchNorm2d(f),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(f, POLICY_SIZE // 64, 1),
+            )
+            self.policy_fc = None
+        else:
+            self.policy_conv = nn.Sequential(
+                nn.Conv2d(f, 32, 1, bias=False), nn.BatchNorm2d(32), nn.ReLU(inplace=True)
+            )
+            self.policy_fc = nn.Linear(32 * 8 * 8, POLICY_SIZE)
+
+        # Value head: legacy spatial FC or spatial + global average pool.
         self.value_conv = nn.Sequential(
             nn.Conv2d(f, 8, 1, bias=False), nn.BatchNorm2d(8), nn.ReLU(inplace=True)
         )
-        self.value_fc1 = nn.Linear(8 * 8 * 8, 128)
+        value_in = 8 * 8 * 8 + (f if self.value_head == "gap" else 0)
+        self.value_fc1 = nn.Linear(value_in, 128)
         self.value_fc2 = nn.Linear(128, self.value_bins)
         self.register_buffer("value_support", torch.linspace(-1.0, 1.0, self.value_bins))
 
@@ -89,10 +133,17 @@ class ChessNet(nn.Module):
         x = self.stem(x)
         x = self.tower(x)
 
-        p = self.policy_conv(x).flatten(1)
-        p = self.policy_fc(p)  # logits
+        if self.policy_head == "conv":
+            # (N, 73, 8, 8) -> (N, 8, 8, 73) -> (N, 64*73): index = from_sq*73 + plane.
+            p = self.policy_conv(x).permute(0, 2, 3, 1).reshape(x.shape[0], POLICY_SIZE)
+        else:
+            p = self.policy_conv(x).flatten(1)
+            assert self.policy_fc is not None
+            p = self.policy_fc(p)  # logits
 
         v = self.value_conv(x).flatten(1)
+        if self.value_head == "gap":
+            v = torch.cat((v, x.mean(dim=(2, 3))), dim=1)
         v = F.relu(self.value_fc1(v))
         value_logits = self.value_fc2(v)
 
@@ -142,10 +193,8 @@ class CudaBatchExecutor:
         if self._cuda:
             self._h2d_stream = torch.cuda.Stream(device=self.device)
             self._compute_stream = torch.cuda.Stream(device=self.device)
-            self._d2h_stream = torch.cuda.Stream(device=self.device)
             self._h2d_done = (torch.cuda.Event(), torch.cuda.Event())
             self._compute_done = (torch.cuda.Event(), torch.cuda.Event())
-            self._d2h_done = (torch.cuda.Event(), torch.cuda.Event())
 
     @property
     def graph_fallback_count(self) -> int:
@@ -158,7 +207,11 @@ class CudaBatchExecutor:
         self._unavailable_buckets.clear()
 
     def _weight_versions(self) -> tuple[int, ...]:
-        return tuple(parameter._version for parameter in self.net.parameters())
+        return (
+            int(self.net.training),
+            *(p._version for p in self.net.parameters()),
+            *(b._version for b in self.net.buffers()),
+        )
 
     def _bucket_for(self, n: int) -> int | None:
         return next((bucket for bucket in self.graph_buckets if n <= bucket), None)
@@ -179,7 +232,7 @@ class CudaBatchExecutor:
     def _capture_bucket(
         self, bucket: int
     ) -> tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, torch.Tensor]:
-        static_input = torch.empty(
+        static_input = torch.zeros(
             (bucket, NUM_INPUT_PLANES, 8, 8), dtype=torch.float32, device=self.device
         )
         # Warm up allocations outside capture so the graph only contains inference.
@@ -393,16 +446,17 @@ class NetEvaluator:
                 )
             logits, value = self._cuda_executor.forward(contiguous)
         elif self._use_cuda_autocast:
-            assert h2d_start is not None and h2d_end is not None
-            assert forward_start is not None and forward_end is not None
-            h2d_start.record()
+            if cuda_events:
+                h2d_start.record()
             x = torch.from_numpy(contiguous).to(self.device)
-            h2d_end.record()
-            forward_start.record()
+            if cuda_events:
+                h2d_end.record()
+                forward_start.record()
             with torch.autocast(device_type="cuda", dtype=torch.float16):
                 logits, value_logits = self.net(x)
             value = self.net.value_from_logits(value_logits)
-            forward_end.record()
+            if cuda_events:
+                forward_end.record()
         else:
             x = torch.from_numpy(contiguous).to(self.device)
             logits, value_logits = self.net(x)

@@ -61,6 +61,7 @@ struct GameActorBatch::Actor {
   int winner = -1;
   bool completed_taken = false;
   bool a_is_white = true;
+  bool ply_is_full_search = true;
   std::mt19937_64 rng;
 };
 
@@ -82,6 +83,15 @@ GameActorBatch::GameActorBatch(int game_count, const GameActorConfig& actor_cfg,
   }
   if (actor_cfg_.value_q_ratio < 0.0f || actor_cfg_.value_q_ratio > 1.0f) {
     throw std::invalid_argument("value_q_ratio must be in [0, 1]");
+  }
+  if (actor_cfg_.fast_sims < 0) {
+    throw std::invalid_argument("fast_sims must be >= 0");
+  }
+  if (actor_cfg_.full_search_prob < 0.0f || actor_cfg_.full_search_prob > 1.0f) {
+    throw std::invalid_argument("full_search_prob must be in [0, 1]");
+  }
+  if (actor_cfg_.fast_sims > 0 && actor_cfg_.full_search_prob <= 0.0f) {
+    throw std::invalid_argument("full_search_prob must be > 0 when fast_sims > 0");
   }
   mcts_cfg_.claim_draw = actor_cfg_.claim_draw;
   mcts_cfg_.draw_contempt = actor_cfg_.draw_contempt;
@@ -132,10 +142,23 @@ void GameActorBatch::advance(Actor& actor) {
     actor.state = GameActorState::NeedTablebase;
     return;
   }
+  start_ply_search(actor);
+}
+
+void GameActorBatch::start_ply_search(Actor& actor) {
+  const bool pcr_active = actor_cfg_.fast_sims > 0 && actor_cfg_.full_search_prob < 1.0f;
+  bool is_full = true;
+  if (pcr_active) {
+    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+    is_full = dist(actor.rng) < actor_cfg_.full_search_prob;
+  }
+  actor.ply_is_full_search = is_full;
+  const int ply_sims = is_full ? actor_cfg_.simulations : actor_cfg_.fast_sims;
+  const bool ply_noise = actor_cfg_.add_noise && is_full;
   // Copy the live board (with repetition / 50-move history) instead of
   // replaying start-FEN + full UCI list every ply.
-  actor.session = std::make_unique<MctsSession>(actor.board, actor_cfg_.simulations, mcts_cfg_,
-                                                actor_cfg_.add_noise);
+  actor.session = std::make_unique<MctsSession>(actor.board, ply_sims, mcts_cfg_,
+                                                ply_noise, actor.rng(), true);
   actor.state = GameActorState::NeedEval;
 }
 
@@ -173,9 +196,7 @@ void GameActorBatch::apply_tablebase(const std::vector<int>& actor_ids,
         complete(actor);
         break;
       case TablebaseOutcome::Unavailable:
-        actor.session = std::make_unique<MctsSession>(actor.board, actor_cfg_.simulations, mcts_cfg_,
-                                                      actor_cfg_.add_noise);
-        actor.state = GameActorState::NeedEval;
+        start_ply_search(actor);
         break;
     }
   }
@@ -273,34 +294,36 @@ void GameActorBatch::finish_search(Actor& actor) {
     complete(actor);
     return;
   }
-  GameActorSample sample;
-  sample.planes.resize(NUM_INPUT_PLANES * 64);
-  fill_planes(actor.board, sample.planes.data());
-  sample.policy.assign(POLICY_SIZE, 0.0f);
   const auto improved = result.improved_policy(mcts_cfg_);
-  for (size_t i = 0; i < result.indices.size(); ++i) {
-    sample.policy[static_cast<size_t>(result.indices[i])] = static_cast<float>(improved[i]);
-  }
-  sample.player = actor.board.side_to_move();
-  double visit_sum = std::accumulate(result.visits.begin(), result.visits.end(), 0.0);
-  double q_sum = 0.0;
-  for (size_t i = 0; i < result.visits.size(); ++i) q_sum += result.visits[i] * result.q_values[i];
-  sample.root_q = static_cast<float>(visit_sum > 0.0 ? q_sum / visit_sum : result.root_value);
-  sample.policy_surprise = static_cast<float>(
-      policy_kl_target_from_prior(result.clean_priors, improved));
-  actor.last_root_value = sample.root_q;
-  actor.samples.push_back(std::move(sample));
+  if (actor.ply_is_full_search) {
+    GameActorSample sample;
+    sample.planes.resize(NUM_INPUT_PLANES * 64);
+    fill_planes(actor.board, sample.planes.data());
+    sample.policy.assign(POLICY_SIZE, 0.0f);
+    for (size_t i = 0; i < result.indices.size(); ++i) {
+      sample.policy[static_cast<size_t>(result.indices[i])] = static_cast<float>(improved[i]);
+    }
+    sample.player = actor.board.side_to_move();
+    double visit_sum = std::accumulate(result.visits.begin(), result.visits.end(), 0.0);
+    double q_sum = 0.0;
+    for (size_t i = 0; i < result.visits.size(); ++i) q_sum += result.visits[i] * result.q_values[i];
+    sample.root_q = static_cast<float>(visit_sum > 0.0 ? q_sum / visit_sum : result.root_value);
+    sample.policy_surprise = static_cast<float>(
+        policy_kl_target_from_prior(result.clean_priors, improved));
+    actor.last_root_value = sample.root_q;
+    actor.samples.push_back(std::move(sample));
 
-  const Color player = actor.board.side_to_move();
-  const bool resign_enabled = actor_cfg_.resign_plies > 0 && actor_cfg_.resign_threshold >= -1.0f;
-  if (resign_enabled && actor.move_count >= actor_cfg_.resign_min_moves) {
-    int& streak = actor.low_value_streak[static_cast<int>(player)];
-    streak = actor.last_root_value <= actor_cfg_.resign_threshold ? streak + 1 : 0;
-    if (streak >= actor_cfg_.resign_plies) {
-      actor.termination = "resign";
-      actor.winner = ~player;
-      complete(actor);
-      return;
+    const Color player = actor.board.side_to_move();
+    const bool resign_enabled = actor_cfg_.resign_plies > 0 && actor_cfg_.resign_threshold >= -1.0f;
+    if (resign_enabled && actor.move_count >= actor_cfg_.resign_min_moves) {
+      int& streak = actor.low_value_streak[static_cast<int>(player)];
+      streak = actor.last_root_value <= actor_cfg_.resign_threshold ? streak + 1 : 0;
+      if (streak >= actor_cfg_.resign_plies) {
+        actor.termination = "resign";
+        actor.winner = ~player;
+        complete(actor);
+        return;
+      }
     }
   }
 
@@ -345,13 +368,21 @@ void GameActorBatch::apply_eval(const std::vector<int>& actor_ids, const float* 
   for (int id : actor_ids) {
     validate_pending_actor(id);
   }
+  struct PendingCleanup {
+    GameActorBatch* self;
+    ~PendingCleanup() {
+      std::erase_if(self->last_eval_actor_ids_, [&](int id) {
+        return self->pending_eval_actor_[static_cast<size_t>(id)] == 0;
+      });
+    }
+  } cleanup{this};
   for (int row = 0; row < n; ++row) {
     const int id = actor_ids[static_cast<size_t>(row)];
     Actor& actor = *actors_[static_cast<size_t>(id)];
+    pending_eval_actor_[static_cast<size_t>(id)] = 0;
     actor.session->apply_eval(logits + static_cast<size_t>(row) * POLICY_SIZE, values + row, 1);
     if (actor.session->done()) finish_search(actor);
   }
-  consume_pending_evals(actor_ids);
 }
 
 void GameActorBatch::apply_eval_legal(const std::vector<int>& actor_ids, const float* legal_logits,
@@ -369,13 +400,22 @@ void GameActorBatch::apply_eval_legal(const std::vector<int>& actor_ids, const f
       throw std::invalid_argument("legal offsets do not match pending legal moves");
     }
   }
+  struct PendingCleanup {
+    GameActorBatch* self;
+    ~PendingCleanup() {
+      std::erase_if(self->last_eval_actor_ids_, [&](int id) {
+        return self->pending_eval_actor_[static_cast<size_t>(id)] == 0;
+      });
+    }
+  } cleanup{this};
   for (int row = 0; row < n; ++row) {
-    Actor& actor = *actors_[static_cast<size_t>(actor_ids[static_cast<size_t>(row)])];
+    const int id = actor_ids[static_cast<size_t>(row)];
+    Actor& actor = *actors_[static_cast<size_t>(id)];
     const int start = offsets[row], end = offsets[row + 1];
+    pending_eval_actor_[static_cast<size_t>(id)] = 0;
     actor.session->apply_eval_legal(legal_logits + start, end - start, values[row]);
     if (actor.session->done()) finish_search(actor);
   }
-  consume_pending_evals(actor_ids);
 }
 
 void GameActorBatch::complete(Actor& actor) {

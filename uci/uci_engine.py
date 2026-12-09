@@ -40,7 +40,9 @@ class UCIEngine:
             elif line.startswith("position"):
                 self._set_position(line)
             elif line.startswith("go"):
-                self._go()
+                self._go(line)
+            elif line == "stop":
+                pass
             elif line in ("quit", "exit"):
                 break
 
@@ -58,34 +60,61 @@ class UCIEngine:
         name = parts[parts.index("name") + 1].lower()
         value = parts[parts.index("value") + 1]
         if name == "simulations":
-            self.cfg.mcts.simulations = int(value)
+            try:
+                val = int(value)
+            except ValueError:
+                return
+            self.cfg.mcts.simulations = max(1, min(val, 100000))
         elif name == "multipv":
-            self.multipv = int(value)
+            try:
+                val = int(value)
+            except ValueError:
+                return
+            self.multipv = max(1, min(val, 5))
 
     def _set_position(self, line: str) -> None:
         tokens = line.split()
-        if "startpos" in tokens:
-            self.board = chess.Board()
-            moves_idx = tokens.index("startpos") + 1
-        elif "fen" in tokens:
-            fen_idx = tokens.index("fen") + 1
-            fen = " ".join(tokens[fen_idx:fen_idx + 6])
-            self.board = chess.Board(fen)
-            moves_idx = fen_idx + 6
-        else:
+        try:
+            if "startpos" in tokens:
+                self.board = chess.Board()
+                moves_idx = tokens.index("startpos") + 1
+            elif "fen" in tokens:
+                fen_idx = tokens.index("fen") + 1
+                fen = " ".join(tokens[fen_idx:fen_idx + 6])
+                self.board = chess.Board(fen)
+                moves_idx = fen_idx + 6
+            else:
+                return
+            if moves_idx < len(tokens) and tokens[moves_idx] == "moves":
+                for mv in tokens[moves_idx + 1:]:
+                    self.board.push_uci(mv)
+        except (ValueError, IndexError):
             return
-        if moves_idx < len(tokens) and tokens[moves_idx] == "moves":
-            for mv in tokens[moves_idx + 1:]:
-                self.board.push_uci(mv)
 
-    def _go(self) -> None:
-        analysis = self.analyzer.analyze(self.board, multipv=max(1, self.multipv))
-        for i, line in enumerate(analysis.lines, start=1):
-            pv = " ".join(line["pv"])
-            self._send(f"info multipv {i} depth 1 score cp {line['eval_cp']} pv {pv}")
+    def _go(self, line: str = "go") -> None:
+        simulations = None
+        parts = line.split()
+        if "nodes" in parts:
+            try:
+                simulations = max(1, min(int(parts[parts.index("nodes") + 1]), 100000))
+            except (ValueError, IndexError):
+                simulations = None
+        if simulations is None:
+            analysis = self.analyzer.analyze(self.board, multipv=max(1, self.multipv))
+        else:
+            analysis = self.analyzer.analyze(
+                self.board, multipv=max(1, self.multipv), simulations=simulations
+            )
+        for i, info in enumerate(analysis.lines, start=1):
+            pv = " ".join(info["pv"])
+            self._send(f"info multipv {i} depth 1 score cp {info['eval_cp']} pv {pv}")
         move = analysis.best_move
-        if move is None:  # no legal move
-            self._send("bestmove 0000")
+        if move is None:
+            legal = next(iter(self.board.legal_moves), None)
+            if legal is not None:
+                self._send(f"bestmove {legal.uci()}")
+            else:
+                self._send("bestmove 0000")
         else:
             self._send(f"bestmove {move}")
 

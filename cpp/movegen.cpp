@@ -2,8 +2,10 @@
 
 #include "board.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
+#include <mutex>
 
 namespace immortalite {
 namespace {
@@ -22,45 +24,44 @@ bool valid_step(Square from, int df, int dr) {
 }
 
 void init_tables_once() {
-  static bool done = false;
-  if (done) return;
-  done = true;
+  static std::once_flag flag;
+  std::call_once(flag, []() {
+    constexpr int kN[8][2] = {{1, 2}, {2, 1}, {2, -1}, {1, -2}, {-1, -2}, {-2, -1}, {-2, 1}, {-1, 2}};
+    constexpr int kK[8][2] = {{0, 1}, {1, 1}, {1, 0}, {1, -1}, {0, -1}, {-1, -1}, {-1, 0}, {-1, 1}};
+    constexpr int kDir[8][2] = {{0, 1}, {1, 1}, {1, 0}, {1, -1}, {0, -1}, {-1, -1}, {-1, 0}, {-1, 1}};
 
-  constexpr int kN[8][2] = {{1, 2}, {2, 1}, {2, -1}, {1, -2}, {-1, -2}, {-2, -1}, {-2, 1}, {-1, 2}};
-  constexpr int kK[8][2] = {{0, 1}, {1, 1}, {1, 0}, {1, -1}, {0, -1}, {-1, -1}, {-1, 0}, {-1, 1}};
-  constexpr int kDir[8][2] = {{0, 1}, {1, 1}, {1, 0}, {1, -1}, {0, -1}, {-1, -1}, {-1, 0}, {-1, 1}};
-
-  for (Square s = 0; s < 64; ++s) {
-    Bitboard n = 0, k = 0;
-    for (auto& d : kN) {
-      if (valid_step(s, d[0], d[1])) n |= bit(square_of(file_of(s) + d[0], rank_of(s) + d[1]));
-    }
-    for (auto& d : kK) {
-      if (valid_step(s, d[0], d[1])) k |= bit(square_of(file_of(s) + d[0], rank_of(s) + d[1]));
-    }
-    kKnightAttacks[s] = n;
-    kKingAttacks[s] = k;
-
-    Bitboard wp = 0, bp = 0;
-    if (valid_step(s, -1, 1)) wp |= bit(square_of(file_of(s) - 1, rank_of(s) + 1));
-    if (valid_step(s, 1, 1)) wp |= bit(square_of(file_of(s) + 1, rank_of(s) + 1));
-    if (valid_step(s, -1, -1)) bp |= bit(square_of(file_of(s) - 1, rank_of(s) - 1));
-    if (valid_step(s, 1, -1)) bp |= bit(square_of(file_of(s) + 1, rank_of(s) - 1));
-    kPawnAttacks[WHITE][s] = wp;
-    kPawnAttacks[BLACK][s] = bp;
-
-    for (int dir = 0; dir < 8; ++dir) {
-      Bitboard ray = 0;
-      int f = file_of(s) + kDir[dir][0];
-      int r = rank_of(s) + kDir[dir][1];
-      while (f >= 0 && f <= 7 && r >= 0 && r <= 7) {
-        ray |= bit(square_of(f, r));
-        f += kDir[dir][0];
-        r += kDir[dir][1];
+    for (Square s = 0; s < 64; ++s) {
+      Bitboard n = 0, k = 0;
+      for (auto& d : kN) {
+        if (valid_step(s, d[0], d[1])) n |= bit(square_of(file_of(s) + d[0], rank_of(s) + d[1]));
       }
-      kRayAttacks[s][dir] = ray;
+      for (auto& d : kK) {
+        if (valid_step(s, d[0], d[1])) k |= bit(square_of(file_of(s) + d[0], rank_of(s) + d[1]));
+      }
+      kKnightAttacks[s] = n;
+      kKingAttacks[s] = k;
+
+      Bitboard wp = 0, bp = 0;
+      if (valid_step(s, -1, 1)) wp |= bit(square_of(file_of(s) - 1, rank_of(s) + 1));
+      if (valid_step(s, 1, 1)) wp |= bit(square_of(file_of(s) + 1, rank_of(s) + 1));
+      if (valid_step(s, -1, -1)) bp |= bit(square_of(file_of(s) - 1, rank_of(s) - 1));
+      if (valid_step(s, 1, -1)) bp |= bit(square_of(file_of(s) + 1, rank_of(s) - 1));
+      kPawnAttacks[WHITE][s] = wp;
+      kPawnAttacks[BLACK][s] = bp;
+
+      for (int dir = 0; dir < 8; ++dir) {
+        Bitboard ray = 0;
+        int f = file_of(s) + kDir[dir][0];
+        int r = rank_of(s) + kDir[dir][1];
+        while (f >= 0 && f <= 7 && r >= 0 && r <= 7) {
+          ray |= bit(square_of(f, r));
+          f += kDir[dir][0];
+          r += kDir[dir][1];
+        }
+        kRayAttacks[s][dir] = ray;
+      }
     }
-  }
+  });
 }
 
 Bitboard sliding_attacks(Square s, Bitboard occ, const int* dirs, int n_dirs) {
@@ -140,21 +141,25 @@ int gen_pseudo_legal(const Position& pos, Move* out, int max_out) {
 
   // Castling
   if (!pos.in_check()) {
-    if (us == WHITE) {
-      if (pos.has_kingside_castling(WHITE) && !(occ & (bit(5) | bit(6))) &&
+    if (us == WHITE && pos.piece_on(4) == W_KING) {
+      if (pos.has_kingside_castling(WHITE) && pos.piece_on(7) == W_ROOK &&
+          !(occ & (bit(5) | bit(6))) &&
           !pos.is_attacked(5, BLACK) && !pos.is_attacked(6, BLACK)) {
         add_move(out, n, max_out, 4, 6, NO_PIECE_TYPE, MF_CASTLE);
       }
-      if (pos.has_queenside_castling(WHITE) && !(occ & (bit(1) | bit(2) | bit(3))) &&
+      if (pos.has_queenside_castling(WHITE) && pos.piece_on(0) == W_ROOK &&
+          !(occ & (bit(1) | bit(2) | bit(3))) &&
           !pos.is_attacked(3, BLACK) && !pos.is_attacked(2, BLACK)) {
         add_move(out, n, max_out, 4, 2, NO_PIECE_TYPE, MF_CASTLE);
       }
-    } else {
-      if (pos.has_kingside_castling(BLACK) && !(occ & (bit(61) | bit(62))) &&
+    } else if (us == BLACK && pos.piece_on(60) == B_KING) {
+      if (pos.has_kingside_castling(BLACK) && pos.piece_on(63) == B_ROOK &&
+          !(occ & (bit(61) | bit(62))) &&
           !pos.is_attacked(61, WHITE) && !pos.is_attacked(62, WHITE)) {
         add_move(out, n, max_out, 60, 62, NO_PIECE_TYPE, MF_CASTLE);
       }
-      if (pos.has_queenside_castling(BLACK) && !(occ & (bit(57) | bit(58) | bit(59))) &&
+      if (pos.has_queenside_castling(BLACK) && pos.piece_on(56) == B_ROOK &&
+          !(occ & (bit(57) | bit(58) | bit(59))) &&
           !pos.is_attacked(59, WHITE) && !pos.is_attacked(58, WHITE)) {
         add_move(out, n, max_out, 60, 58, NO_PIECE_TYPE, MF_CASTLE);
       }
@@ -270,13 +275,15 @@ int generate_pseudo_ep(const Position& pos, Move* out, int max_out) {
 }
 
 int generate_legal_moves(const Position& pos, Move* out, int max_out) {
-  Move buf[256];
-  int pseudo = gen_pseudo_legal(pos, buf, 256);
+  constexpr int kMoveBufCap = 512;
+  Move buf[kMoveBufCap];
+  int pseudo = gen_pseudo_legal(pos, buf, kMoveBufCap);
+  const int pseudo_n = std::min(pseudo, kMoveBufCap);
   // Legal probes only inspect the fixed board state. Do not copy potentially
   // long repetition history or update hashes for every pseudo-legal move.
   Position tmp = pos.copy_without_history();
   int n = 0;
-  for (int i = 0; i < pseudo; ++i) {
+  for (int i = 0; i < pseudo_n; ++i) {
     if (!leaves_king_in_check(tmp, buf[i])) {
       if (n < max_out) out[n] = buf[i];
       ++n;
@@ -286,9 +293,9 @@ int generate_legal_moves(const Position& pos, Move* out, int max_out) {
   // when in check, king flights come first, then other evasions, preserving
   // relative order within each group (affects PUCT first-max tie-breaks).
   if (pos.in_check() && n > 1) {
-    const int write_n = n < max_out ? n : max_out;
+    const int write_n = std::min({n, max_out, kMoveBufCap});
     Square ksq = pos.king_square(pos.side_to_move());
-    Move reordered[256];
+    Move reordered[kMoveBufCap];
     int w = 0;
     for (int i = 0; i < write_n; ++i) {
       if (out[i].from() == ksq) reordered[w++] = out[i];
@@ -302,10 +309,12 @@ int generate_legal_moves(const Position& pos, Move* out, int max_out) {
 }
 
 int generate_legal_moves(const Position& pos, std::vector<Move>& out) {
-  Move buf[256];
-  int n = generate_legal_moves(pos, buf, 256);
-  out.assign(buf, buf + n);
-  return n;
+  constexpr int kMoveBufCap = 512;
+  Move buf[kMoveBufCap];
+  int n = generate_legal_moves(pos, buf, kMoveBufCap);
+  const int count = std::min(n, kMoveBufCap);
+  out.assign(buf, buf + count);
+  return count;
 }
 
 }  // namespace immortalite

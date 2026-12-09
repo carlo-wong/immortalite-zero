@@ -87,10 +87,13 @@ void MctsSession::begin_search_from_root() {
 }
 
 MctsSession::MctsSession(std::string_view fen, int simulations, const MctsConfig& cfg,
-                         bool add_noise, const std::vector<std::string>& moves_from_fen)
+                         bool add_noise, const std::vector<std::string>& moves_from_fen,
+                         std::uint64_t rng_seed, bool use_rng_seed)
     : cfg_(cfg),
       sims_target_(simulations > 0 ? simulations : cfg.simulations),
-      add_noise_(add_noise) {
+      add_noise_(add_noise),
+      rng_seed_(rng_seed),
+      use_rng_seed_(use_rng_seed) {
   init_attack_tables();
   init_zobrist();
   if (!root_board_.set_fen(fen)) {
@@ -107,10 +110,12 @@ MctsSession::MctsSession(std::string_view fen, int simulations, const MctsConfig
 }
 
 MctsSession::MctsSession(const Position& root, int simulations, const MctsConfig& cfg,
-                         bool add_noise)
+                         bool add_noise, std::uint64_t rng_seed, bool use_rng_seed)
     : cfg_(cfg),
       sims_target_(simulations > 0 ? simulations : cfg.simulations),
       add_noise_(add_noise),
+      rng_seed_(rng_seed),
+      use_rng_seed_(use_rng_seed),
       root_board_(root) {
   init_attack_tables();
   init_zobrist();
@@ -141,11 +146,14 @@ float MctsSession::value_from_outcome(const Outcome& outcome, const Position& bo
 std::pair<int, MctsSession::Node*> MctsSession::select_child(Node& node) const {
   float c_puct = cfg_.c_puct;
   float sqrt_n = std::sqrt(static_cast<float>(node.N));
+  const bool use_fpu = cfg_.fpu_reduction >= 0.0f;
+  const float fpu_q =
+      use_fpu ? std::clamp(node.eval_value - cfg_.fpu_reduction, -1.0f, 1.0f) : 0.0f;
   float best = -std::numeric_limits<float>::infinity();
   int best_idx = -1;
   Node* best_child = nullptr;
   for (auto& [idx, child] : node.children) {
-    float q = static_cast<float>(-child->Q());
+    float q = child->N > 0 ? static_cast<float>(-child->Q()) : fpu_q;
     float u = c_puct * child->prior * sqrt_n / (1.0f + static_cast<float>(child->N));
     float score = q + u;
     if (score > best) {
@@ -159,6 +167,7 @@ std::pair<int, MctsSession::Node*> MctsSession::select_child(Node& node) const {
 
 void MctsSession::expand_from_eval(Node& node, const Position& board, const float* logits,
                                    float value) {
+  node.eval_value = value;
   const std::vector<std::pair<int, Move>>* mapping_ptr = &pending_legal_mapping_;
   std::vector<std::pair<int, Move>> generated;
   if (pending_legal_mapping_.empty()) {
@@ -167,7 +176,6 @@ void MctsSession::expand_from_eval(Node& node, const Position& board, const floa
   }
   const auto& mapping = *mapping_ptr;
   if (mapping.empty()) {
-    (void)value;
     return;
   }
   ++nodes_expanded_;
@@ -183,6 +191,7 @@ void MctsSession::expand_from_eval(Node& node, const Position& board, const floa
 void MctsSession::expand_from_legal_eval(Node& node, const Position& board,
                                          const float* legal_logits, float value) {
   (void)board;
+  node.eval_value = value;
   if (pending_legal_mapping_.empty()) {
     throw std::logic_error("expand_from_legal_eval without cached legal mapping");
   }
@@ -196,7 +205,6 @@ void MctsSession::expand_from_legal_eval(Node& node, const Position& board,
     }
   }
   if (mapping.empty()) {
-    (void)value;
     return;
   }
   ++nodes_expanded_;
@@ -245,8 +253,7 @@ void MctsSession::clear_pending_legal() {
 
 void MctsSession::add_dirichlet_noise(Node& root) {
   if (root.children.empty()) return;
-  std::random_device rd;
-  std::mt19937 gen(rd());
+  std::mt19937_64 gen(use_rng_seed_ ? rng_seed_ : static_cast<std::uint64_t>(std::random_device{}()));
   std::gamma_distribution<double> gamma(cfg_.dirichlet_alpha, 1.0);
   std::vector<double> noise(root.children.size());
   double sum = 0;

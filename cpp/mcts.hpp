@@ -22,6 +22,9 @@ struct MctsConfig {
   float gumbel_c_scale = 0.1f;
   float draw_contempt = 1.0f / 3.0f;
   bool claim_draw = true;
+  // First-Play Urgency (FPU) reduction for unvisited children.
+  // <0 = legacy FPU (0.0); >=0 = clamp(parent_eval - fpu_reduction, -1, 1).
+  float fpu_reduction = -1.0f;
 };
 
 struct MctsResult {
@@ -63,11 +66,13 @@ class MctsSession {
   // For self-play with prior game history, pass the game's start FEN and the
   // UCI move list so claim_draw / repetition planes match python-chess.
   MctsSession(std::string_view fen, int simulations, const MctsConfig& cfg, bool add_noise,
-              const std::vector<std::string>& moves_from_fen = {});
+              const std::vector<std::string>& moves_from_fen = {},
+              std::uint64_t rng_seed = 0, bool use_rng_seed = false);
 
   // Prefer this for self-play: copies an already-advanced Position (including
   // undo/repetition history) so each ply does not replay start-FEN + UCI.
-  MctsSession(const Position& root, int simulations, const MctsConfig& cfg, bool add_noise);
+  MctsSession(const Position& root, int simulations, const MctsConfig& cfg, bool add_noise,
+              std::uint64_t rng_seed = 0, bool use_rng_seed = false);
 
   bool done() const { return done_; }
 
@@ -106,6 +111,7 @@ class MctsSession {
     Move move = NULL_MOVE;
     int N = 0;
     double W = 0.0;
+    float eval_value = 0.0f;
     bool terminal_checked = false;
     bool is_terminal = false;
     float terminal_value = 0.0f;
@@ -138,6 +144,8 @@ class MctsSession {
   int sims_target_ = 0;
   int sims_done_ = 0;
   bool add_noise_ = false;
+  std::uint64_t rng_seed_ = 0;
+  bool use_rng_seed_ = false;
   bool done_ = false;
   bool need_root_eval_ = true;
   bool waiting_for_eval_ = false;

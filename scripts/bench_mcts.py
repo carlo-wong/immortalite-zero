@@ -64,30 +64,39 @@ def main() -> None:
     cfg = MCTSConfig(simulations=args.sims, claim_draw=True)
     ev = UniformEvaluator()
 
-    # Native
-    os.environ.pop("IMMORTALITE_ZERO_FORCE_PYTHON", None)
-    os.environ.pop("IMMORTALITE_ONE_FORCE_PYTHON", None)
-    os.environ["USE_NATIVE"] = "1"
-    native_mcts = MCTS(ev, cfg)
-    if not native_mcts.using_native:
-        raise SystemExit("native MCTS unavailable — run `pip install -e .` first")
-    t_native = _run_loop("native", native_mcts, args.fen, args.sims, args.searches)
+    env_keys = ("USE_NATIVE", "IMMORTALITE_ZERO_FORCE_PYTHON", "IMMORTALITE_ONE_FORCE_PYTHON")
+    saved_env = {key: os.environ.get(key) for key in env_keys}
+    try:
+        # Native
+        os.environ.pop("IMMORTALITE_ZERO_FORCE_PYTHON", None)
+        os.environ.pop("IMMORTALITE_ONE_FORCE_PYTHON", None)
+        os.environ["USE_NATIVE"] = "1"
+        native_mcts = MCTS(ev, cfg)
+        if not native_mcts.using_native:
+            raise SystemExit("native MCTS unavailable — run `pip install -e .` first")
+        t_native = _run_loop("native", native_mcts, args.fen, args.sims, args.searches)
 
-    # Python
-    py_mcts = PythonMCTS(ev, cfg)
-    t_py = _run_loop("python", py_mcts, args.fen, args.sims, args.searches)
+        # Python
+        py_mcts = PythonMCTS(ev, cfg)
+        t_py = _run_loop("python", py_mcts, args.fen, args.sims, args.searches)
 
-    speedup = t_py / t_native if t_native > 0 else float("inf")
-    print(f"speedup    native is {speedup:.2f}× faster than Python "
-          f"(uniform logits, CPU, no torch forward)")
+        speedup = t_py / t_native if t_native > 0 else float("inf")
+        print(f"speedup    native is {speedup:.2f}× faster than Python "
+              f"(uniform logits, CPU, no torch forward)")
 
-    # Optional: with real net forward (still CPU)
-    net_ev = NetEvaluator(ChessNet(Config().net), device="cpu")
-    os.environ["USE_NATIVE"] = "1"
-    native_net = MCTS(net_ev, cfg)
-    t_nn = _run_loop("native+nn", native_net, args.fen, args.sims, max(5, args.searches // 3))
-    print(f"note       native+nn includes ChessNet forward on CPU "
-          f"({t_nn*1000:.1f} ms/search)")
+        # Optional: with real net forward (still CPU)
+        net_ev = NetEvaluator(ChessNet(Config().net), device="cpu")
+        os.environ["USE_NATIVE"] = "1"
+        native_net = MCTS(net_ev, cfg)
+        t_nn = _run_loop("native+nn", native_net, args.fen, args.sims, max(5, args.searches // 3))
+        print(f"note       native+nn includes ChessNet forward on CPU "
+              f"({t_nn*1000:.1f} ms/search)")
+    finally:
+        for key, value in saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 if __name__ == "__main__":

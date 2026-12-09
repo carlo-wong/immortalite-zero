@@ -29,6 +29,9 @@ struct GameActorConfig {
   int tb_max_pieces = 5;
   float fast_mate_bonus = 0.0f;
   bool add_noise = true;
+  // KataGo Playout Cap Randomization (0 = disabled, all plies run simulations).
+  int fast_sims = 0;
+  float full_search_prob = 1.0f;
 };
 
 struct TablebaseRequest {
@@ -84,6 +87,7 @@ class GameActorBatch {
  private:
   struct Actor;
   void advance(Actor& actor);
+  void start_ply_search(Actor& actor);
   void complete(Actor& actor);
   void finish_search(Actor& actor);
   void begin_eval_validation();

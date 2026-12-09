@@ -36,7 +36,18 @@ def _extract_checkpoint_version(path: str) -> tuple[int | None, str]:
 
     if not isinstance(state, dict):
         return None, "unexpected_state_type"
-    return int(state.get("encoding_version", 1)), ""
+    notes: list[str] = []
+    if isinstance(state.get("net"), dict):
+        n = state["net"]
+        notes.append(
+            f"{n.get('blocks', '?')}x{n.get('filters', '?')}"
+            f"(se={n.get('se_channels', 0)},p={n.get('policy_head', 'fc')},v={n.get('value_head', 'fc')})"
+        )
+    if state.get("value_target") is not None:
+        notes.append(f"vt={state['value_target']}")
+    if state.get("iteration") is not None:
+        notes.append(f"iter={state['iteration']}")
+    return int(state.get("encoding_version", 1)), " ".join(notes)
 
 
 def _extract_shard_version(path: str) -> tuple[int | None, str]:

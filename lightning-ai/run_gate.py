@@ -18,14 +18,12 @@ import sys
 from typing import Any
 
 # --- edit checkpoints and match settings here (matches run_train.py gate_* defaults) ---
-# Use an int (iteration number) or the string "latest".
-# GATE_MATCHES runs in order; each pair is logged to metrics_gates.csv.
-CHECKPOINT_A: int | str = 620
-CHECKPOINT_B: int | str = 600  # adjacent (kept for backwards-compatible single-pair edits)
-GATE_MATCHES: list[tuple[int | str, int | str]] = [
-    (620, 600),  # adjacent
-    (620, 580),  # lag / formal champ
-]
+# Use an int (iteration number), "latest", or an explicit path to a .pt file
+# (e.g. "../results/ckpt_iter_0660.pt" to gate v2 against the legacy champion).
+# Leave GATE_MATCHES empty to auto-gate latest vs (tip - 20) plus legacy ckpt_iter_0660 if present.
+CHECKPOINT_A: int | str = "latest"
+CHECKPOINT_B: int | str = 0
+GATE_MATCHES: list[tuple[int | str, int | str]] = []
 
 GATE_GAMES = 256
 GATE_SIMS = 100
@@ -38,15 +36,19 @@ DRAW_PENALTY = 1 / 3
 
 
 def _resolve_checkpoint(ckpt_dir: str, ref: int | str) -> tuple[str, str]:
-    if ref == "latest":
-        return os.path.join(ckpt_dir, "latest.pt"), "Latest"
+    if isinstance(ref, str):
+        if ref == "latest":
+            return os.path.join(ckpt_dir, "latest.pt"), "Latest"
+        if ref.endswith(".pt") or os.path.sep in ref or "/" in ref:
+            return os.path.abspath(ref), os.path.basename(ref)
     iteration = int(ref)
     return os.path.join(ckpt_dir, f"ckpt_iter_{iteration:04d}.pt"), f"Iter {iteration}"
 
 
 def _checkpoint_iteration(checkpoint_ref: int | str, state: dict) -> int:
-    if checkpoint_ref == "latest":
-        return int(state.get("iteration", -1)) if isinstance(state, dict) else -1
+    if isinstance(checkpoint_ref, str):
+        if checkpoint_ref == "latest" or checkpoint_ref.endswith(".pt") or os.path.sep in checkpoint_ref or "/" in checkpoint_ref:
+            return int(state.get("iteration", -1)) if isinstance(state, dict) else -1
     return int(checkpoint_ref)
 
 
@@ -95,7 +97,6 @@ def run_gate_match(
     cfg.train.draw_penalty = draw_penalty
     cfg.train.syzygy_path = paths.tb_dir
     cfg.train.checkpoint_dir = paths.ckpt_dir
-    tablebase = chess.syzygy.open_tablebase(paths.tb_dir)
 
     path_a, label_a = _resolve_checkpoint(paths.ckpt_dir, checkpoint_a)
     path_b, label_b = _resolve_checkpoint(paths.ckpt_dir, checkpoint_b)
@@ -118,69 +119,91 @@ def run_gate_match(
         net.eval()
         return net, state
 
-    print(f"Loading A ({label_a}): {path_a}")
-    net_a, state_a = load_gate_net(path_a)
-    print(f"Loading B ({label_b}): {path_b}")
-    net_b, state_b = load_gate_net(path_b)
-    book_note = (
-        f", book={openings_spec} ({len(openings)} lines × 2 colors)"
-        if openings
-        else ", book=none"
-    )
-    print(
-        f"\nMatch: {label_a} vs {label_b} "
-        f"(SPRT cap {gate_games} games, {gate_sims} sims, workers={gate_workers}, "
-        f"concurrency={gate_concurrency}, exploration={gate_exploration_moves}{book_note}, "
-        f"elo0={ELO0}, elo1={ELO1})..."
-    )
+    tablebase = chess.syzygy.open_tablebase(paths.tb_dir)
+    try:
+        print(f"Loading A ({label_a}): {path_a}")
+        net_a, state_a = load_gate_net(path_a)
+        print(f"Loading B ({label_b}): {path_b}")
+        net_b, state_b = load_gate_net(path_b)
+        book_note = (
+            f", book={openings_spec} ({len(openings)} lines × 2 colors)"
+            if openings
+            else ", book=none"
+        )
+        print(
+            f"\nMatch: {label_a} vs {label_b} "
+            f"(SPRT cap {gate_games} games, {gate_sims} sims, workers={gate_workers}, "
+            f"concurrency={gate_concurrency}, exploration={gate_exploration_moves}{book_note}, "
+            f"elo0={ELO0}, elo1={ELO1})..."
+        )
 
-    metrics = play_match(
-        net_a, net_b, cfg,
-        n_games=gate_games,
-        sims=gate_sims,
-        device=device,
-        exploration_moves=gate_exploration_moves,
-        tablebase=tablebase,
-        sprt=True,
-        sprt_elo0=ELO0,
-        sprt_elo1=ELO1,
-        sprt_alpha=ALPHA,
-        sprt_beta=BETA,
-        workers=gate_workers,
-        concurrency=gate_concurrency,
-        openings=openings,
-    )
-    tablebase.close()
+        metrics = play_match(
+            net_a, net_b, cfg,
+            n_games=gate_games,
+            sims=gate_sims,
+            device=device,
+            exploration_moves=gate_exploration_moves,
+            tablebase=tablebase,
+            sprt=True,
+            sprt_elo0=ELO0,
+            sprt_elo1=ELO1,
+            sprt_alpha=ALPHA,
+            sprt_beta=BETA,
+            workers=gate_workers,
+            concurrency=gate_concurrency,
+            openings=openings,
+        )
 
-    iter_a = _checkpoint_iteration(checkpoint_a, state_a)
-    iter_b = _checkpoint_iteration(checkpoint_b, state_b)
-    _log_gate_metrics(paths.ckpt_dir, iter_a, iter_b, metrics, gate_games)
+        iter_a = _checkpoint_iteration(checkpoint_a, state_a)
+        iter_b = _checkpoint_iteration(checkpoint_b, state_b)
+        _log_gate_metrics(paths.ckpt_dir, iter_a, iter_b, metrics, gate_games)
 
-    winrate = metrics["winrate"]
-    wins = metrics["wins_as_white"] + metrics["wins_as_black"]
-    losses = metrics["losses_as_white"] + metrics["losses_as_black"]
-    draws = metrics["draws_as_white"] + metrics["draws_as_black"]
-    wdl = f"+{wins} ={draws} -{losses}"
+        winrate = metrics["winrate"]
+        wins = metrics["wins_as_white"] + metrics["wins_as_black"]
+        losses = metrics["losses_as_white"] + metrics["losses_as_black"]
+        draws = metrics["draws_as_white"] + metrics["draws_as_black"]
+        wdl = f"+{wins} ={draws} -{losses}"
 
-    print("\n" + "=" * 40)
-    print("MATCH COMPLETED")
-    print(f"{label_a} score vs {label_b}: {winrate:.3f} [{wdl}] ({metrics['games_played']} games)")
-    print(f"  As White: Wins: {metrics['wins_as_white']}, Losses: {metrics['losses_as_white']}, Draws: {metrics['draws_as_white']}")
-    print(f"  As Black: Wins: {metrics['wins_as_black']}, Losses: {metrics['losses_as_black']}, Draws: {metrics['draws_as_black']}")
-    print(f"  Mean Game Length: {metrics['mean_game_len']:.1f} plies")
-    print(f"  Terminations: {metrics['terminations']}")
-    print(f"  Elo CI: {metrics['elo']:.2f} [{metrics['elo_lower']:.2f}, {metrics['elo_upper']:.2f}] LOS={metrics['los']:.4f}")
-    print(f"  SPRT: {sprt_verdict_label(metrics['sprt_decision'])} (llr={metrics['llr']:.2f}, games={metrics['games_played']})")
-    print(f"  Logged to: {os.path.join(paths.ckpt_dir, 'metrics_gates.csv')}")
-    print(f"Result: {label_a} {sprt_verdict_label(metrics['sprt_decision'])} vs {label_b}")
-    print("=" * 40)
-    return metrics
+        print("\n" + "=" * 40)
+        print("MATCH COMPLETED")
+        print(f"{label_a} score vs {label_b}: {winrate:.3f} [{wdl}] ({metrics['games_played']} games)")
+        print(f"  As White: Wins: {metrics['wins_as_white']}, Losses: {metrics['losses_as_white']}, Draws: {metrics['draws_as_white']}")
+        print(f"  As Black: Wins: {metrics['wins_as_black']}, Losses: {metrics['losses_as_black']}, Draws: {metrics['draws_as_black']}")
+        print(f"  Mean Game Length: {metrics['mean_game_len']:.1f} plies")
+        print(f"  Terminations: {metrics['terminations']}")
+        print(f"  Elo CI: {metrics['elo']:.2f} [{metrics['elo_lower']:.2f}, {metrics['elo_upper']:.2f}] LOS={metrics['los']:.4f}")
+        print(f"  SPRT: {sprt_verdict_label(metrics['sprt_decision'])} (llr={metrics['llr']:.2f}, games={metrics['games_played']})")
+        print(f"  Logged to: {os.path.join(paths.ckpt_dir, 'metrics_gates.csv')}")
+        print(f"Result: {label_a} {sprt_verdict_label(metrics['sprt_decision'])} vs {label_b}")
+        print("=" * 40)
+        return metrics
+    finally:
+        tablebase.close()
 
 
 def main() -> None:
+    from paths import resolve_paths
     from studio_sleep import maybe_stop_studio
 
-    matches = list(GATE_MATCHES) if GATE_MATCHES else [(CHECKPOINT_A, CHECKPOINT_B)]
+    if GATE_MATCHES:
+        matches: list[tuple[int | str, int | str]] = list(GATE_MATCHES)
+    else:
+        import torch
+
+        paths = resolve_paths()
+        latest_path = os.path.join(paths.ckpt_dir, "latest.pt")
+        matches = []
+        if os.path.isfile(latest_path):
+            tip = int(torch.load(latest_path, map_location="cpu").get("iteration", -1))
+            if tip >= 20:
+                matches.append((tip, tip - 20))
+            if tip >= 40:
+                matches.append((tip, tip - 40))
+            legacy_champ = os.path.join(paths.legacy_ckpt_dir, "ckpt_iter_0660.pt")
+            if os.path.isfile(legacy_champ):
+                matches.append(("latest", legacy_champ))
+        if not matches:
+            matches = [(CHECKPOINT_A, CHECKPOINT_B)]
     try:
         for i, (ckpt_a, ckpt_b) in enumerate(matches, start=1):
             print(f"\n### Gate {i}/{len(matches)}: {ckpt_a} vs {ckpt_b}")

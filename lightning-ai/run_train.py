@@ -34,28 +34,35 @@ from studio_sleep import SLEEP_STUDIO, maybe_stop_studio
 STOP_INTERVAL = 20  # stop after completing iters 160, 180, 200, …
 
 TRAIN = {
-    "sims": 200,  # self-play; gate stays 100
+    # v2 architecture: 10x128 SE-ResNet + spatial 8x8x73 conv policy + GAP value (~3.31M params).
+    "blocks": 10,
+    "filters": 128,
+    "se_channels": 32,
+    "policy_head": "conv",
+    "value_head": "gap",
+    # KataGo Playout Cap Randomization: 35% full 320-sim plies (recorded + noise),
+    # 65% fast 48-sim plies (avg ~143.2 sims/ply; gates always disable PCR).
+    "sims": 320,  # full-search self-play; gate stays 100
+    "fast_sims": 48,
+    "full_search_prob": 0.35,
+    "fpu_reduction": 0.25,  # relative FPU: clamp(parent_eval - 0.25, -1, 1)
     "c_puct": 1.25,  # post-500 search retune; gates keep Config default 1.5
-    # Discard hygiene: restore baseline alpha after failed 0.15 tip (561-580).
     "dirichlet_alpha": 0.30,
     "dirichlet_epsilon": 0.25,
     "gate_sims": 100,  # manual gate (run_gate.py / run_train_and_gate.py) only
-    "games": 160,  # rewind tip 660; games↑ 192 canary discarded (soft_dud lag-40)
-    "train_steps": 800,
+    "games": 160,
+    "train_steps": 350,  # ~7.2x reuse ratio on ~6.2k PCR samples/iter
     "concurrency": 160,
     "selfplay_workers": 4,  # Lightning T4 vCPUs; CUDA central inference auto-enables
-    "replay_buffer": 200_000,
-    "replay_window": 200_000,
+    "replay_buffer": 150_000,
+    "replay_window": 150_000,
     "draw_penalty": 1 / 3,
-    # Per-ply MCTS root Q labels; gates still use WDL.
-    "value_target": "root_q",
-    "value_q_ratio": 0.5,  # unused when value_target=root_q; kept for CLI compatibility
-    # Equal policy/value weight (1.5 stall at 401–420; rewind 400).
+    # Soft Q+Z blend: 50% 320-sim root Q + 50% true game outcome z.
+    "value_target": "q_z",
+    "value_q_ratio": 0.5,
     "value_coef": 1.0,
-    # WDL canary discarded (680vs660 soft-dud); keep head/coef off.
     "wdl_head": False,
     "wdl_coef": 0.0,
-    # Surprise 0.5 failed gate 420 vs 400 (−38 Elo); leave off.
     "policy_surprise_data_weight": 0.0,
     "gate_games": 256,
     "gate_workers": 4,
@@ -66,21 +73,59 @@ TRAIN = {
     "save_every": 10,
     "resume": True,
     "resign": False,
-    "lr": 7.5e-5,
-    "lr_min": 7.5e-5,
-    "lr_total_iters": 10_000,
-    "lr_warmup_iters": 0,
+    "lr": 3e-4,
+    "lr_min": 1e-4,
+    "lr_total_iters": 600,
+    "lr_warmup_iters": 5,
     "grad_clip": 10.0,
-    # Rewind tip 660 after failed WDL tip; AZ mixture held (not a new knob).
     "move_temperature": 4.0,
     "move_temperature_plies": 10,
-    # Match live Colab mixture (spent AZ-native; not a new knob this block).
     "random_opening_plies": 1,
     "random_opening_probability": 0.30,
 }
 RESIGN_THRESHOLD = -0.90
 RESIGN_PLIES = 3
 RESIGN_MIN_MOVES = 20
+
+# Warm-start distillation settings (runs automatically once if v2 latest.pt is absent).
+DISTILL_MAX_ITER = 660
+DISTILL_MAX_SHARDS = 60
+DISTILL_EPOCHS = 2
+DISTILL_BATCH_SIZE = 256
+
+
+def maybe_distill_bootstrap(paths, train_cfg, *, device: str = "cuda") -> bool:
+    """Warm-start ckpt_iter_0000.pt + latest.pt from legacy shards if v2 dir is fresh."""
+    import glob
+
+    resume_path = os.path.join(paths.ckpt_dir, "latest.pt")
+    legacy_dir = getattr(paths, "legacy_ckpt_dir", "")
+    if os.path.exists(resume_path) or not legacy_dir or not os.path.isdir(legacy_dir):
+        return False
+    shards = glob.glob(os.path.join(legacy_dir, "samples_iter_*.npz"))
+    if not shards:
+        return False
+    distill_cmd = [
+        sys.executable, "scripts/distill_shards.py",
+        "--shards-dir", legacy_dir,
+        "--out-dir", paths.ckpt_dir,
+        "--blocks", str(train_cfg["blocks"]),
+        "--filters", str(train_cfg["filters"]),
+        "--se-channels", str(train_cfg["se_channels"]),
+        "--policy-head", str(train_cfg["policy_head"]),
+        "--value-head", str(train_cfg["value_head"]),
+        "--max-iter", str(DISTILL_MAX_ITER),
+        "--max-shards", str(DISTILL_MAX_SHARDS),
+        "--epochs", str(DISTILL_EPOCHS),
+        "--batch-size", str(DISTILL_BATCH_SIZE),
+        "--stamp-value-target", str(train_cfg["value_target"]),
+        "--device", device,
+    ]
+    print(f"Bootstrapping v2 net from {len(shards)} legacy shards in {legacy_dir}...")
+    print("distill cmd:", " ".join(distill_cmd))
+    os.chdir(paths.repo_dir)
+    subprocess.run(distill_cmd, check=True)
+    return True
 
 
 
@@ -108,22 +153,105 @@ def _needs_wdl_optimizer_reset(
     return not (isinstance(net_stamp, dict) and bool(net_stamp.get("wdl_head", False)))
 
 
+def build_train_cmd(
+    paths,
+    train_cfg,
+    *,
+    preset,
+    resume_path,
+    train_iterations,
+    reset_optimizer,
+) -> list[str]:
+    """Build the full ``python -m engine.train ...`` command."""
+    resume_args: list[str] = []
+    if train_cfg["resume"]:
+        if os.path.exists(resume_path):
+            resume_args = ["--resume", resume_path]
+        else:
+            print("WARNING: resume=True but no latest.pt — starting at iter 0")
+
+    wdl_args: list[str] = []
+    if train_cfg["wdl_head"]:
+        wdl_args = ["--wdl-head", "--wdl-coef", str(TRAIN["wdl_coef"])]
+    else:
+        wdl_args = ["--wdl-coef", "0"]
+
+    resign_args: list[str] = []
+    if train_cfg["resign"]:
+        resign_args = [
+            "--resign-threshold", str(RESIGN_THRESHOLD),
+            "--resign-plies", str(RESIGN_PLIES),
+            "--resign-min-moves", str(RESIGN_MIN_MOVES),
+        ]
+
+    cmd = [
+        sys.executable, "-m", "engine.train",
+        "--iterations", str(train_iterations),
+        *preset,
+        "--blocks", str(train_cfg["blocks"]),
+        "--filters", str(train_cfg["filters"]),
+        "--se-channels", str(train_cfg["se_channels"]),
+        "--policy-head", str(train_cfg["policy_head"]),
+        "--value-head", str(train_cfg["value_head"]),
+        "--games", str(train_cfg["games"]),
+        "--train-steps", str(train_cfg["train_steps"]),
+        "--concurrency", str(train_cfg["concurrency"]),
+        "--selfplay-workers", str(train_cfg["selfplay_workers"]),
+        "--replay-buffer", str(train_cfg["replay_buffer"]),
+        "--replay-window", str(train_cfg["replay_window"]),
+        "--sims", str(train_cfg["sims"]),
+        "--fast-sims", str(train_cfg["fast_sims"]),
+        "--full-search-prob", str(train_cfg["full_search_prob"]),
+        "--fpu-reduction", str(train_cfg["fpu_reduction"]),
+        "--c-puct", str(train_cfg["c_puct"]),
+        "--dirichlet-alpha", str(train_cfg["dirichlet_alpha"]),
+        "--dirichlet-epsilon", str(train_cfg["dirichlet_epsilon"]),
+        "--draw-penalty", str(train_cfg["draw_penalty"]),
+        "--value-target", str(train_cfg["value_target"]),
+        "--value-q-ratio", str(train_cfg["value_q_ratio"]),
+        "--value-coef", str(train_cfg["value_coef"]),
+        "--policy-surprise-data-weight", str(train_cfg["policy_surprise_data_weight"]),
+        *wdl_args,
+        *resign_args,
+        "--syzygy-path", paths.tb_dir,
+        "--save-every", str(train_cfg["save_every"]),
+        "--gate-every", "0",
+        "--quick-eval-games", "0",
+        "--lr", str(train_cfg["lr"]),
+        "--lr-min", str(train_cfg["lr_min"]),
+        "--lr-total-iters", str(train_cfg["lr_total_iters"]),
+        "--lr-warmup-iters", str(train_cfg["lr_warmup_iters"]),
+        "--grad-clip", str(train_cfg["grad_clip"]),
+        "--move-temperature", str(train_cfg["move_temperature"]),
+        "--move-temperature-plies", str(train_cfg["move_temperature_plies"]),
+        "--random-opening-plies", str(train_cfg["random_opening_plies"]),
+        "--random-opening-probability", str(train_cfg["random_opening_probability"]),
+        "--checkpoint-dir", paths.ckpt_dir,
+        *resume_args,
+    ]
+    if reset_optimizer:
+        cmd.append("--reset-optimizer")
+    if train_cfg["resume"] and os.path.exists(resume_path):
+        state = torch.load(resume_path, map_location="cpu")
+        if int(state.get("iteration", -1)) + 1 <= 25:
+            cmd.append("--allow-cold-buffer")
+    return cmd
+
+
 def main() -> None:
     try:
         paths = resolve_paths()
         ensure_ckpt_dir(paths)
         rtbw = validate_syzygy(paths.tb_dir)
 
+        if not torch.cuda.is_available():
+            raise SystemExit("CUDA is unavailable — Lightning training requires a GPU.")
+
         preset = ["--device", "cuda", "--gpu"]
 
-        resume_path = os.path.join(paths.ckpt_dir, "latest.pt")
-        resume_args: list[str] = []
-        if TRAIN["resume"]:
-            if os.path.exists(resume_path):
-                resume_args = ["--resume", resume_path]
-            else:
-                print("WARNING: resume=True but no latest.pt — starting at iter 0")
+        maybe_distill_bootstrap(paths, TRAIN, device="cuda")
 
+        resume_path = os.path.join(paths.ckpt_dir, "latest.pt")
         start_iter, end_iter, train_iterations = _training_span(
             resume_path, TRAIN["resume"], STOP_INTERVAL,
         )
@@ -132,60 +260,14 @@ def main() -> None:
             resume=bool(TRAIN["resume"]),
             wdl_head=bool(TRAIN["wdl_head"]),
         )
-
-        wdl_args: list[str] = []
-        if TRAIN["wdl_head"]:
-            wdl_args = ["--wdl-head", "--wdl-coef", str(TRAIN["wdl_coef"])]
-        else:
-            wdl_args = ["--wdl-coef", "0"]
-
-        resign_args: list[str] = []
-        if TRAIN["resign"]:
-            resign_args = [
-                "--resign-threshold", str(RESIGN_THRESHOLD),
-                "--resign-plies", str(RESIGN_PLIES),
-                "--resign-min-moves", str(RESIGN_MIN_MOVES),
-            ]
-
-        cmd = [
-            sys.executable, "-m", "engine.train",
-            "--iterations", str(train_iterations),
-            *preset,
-            "--games", str(TRAIN["games"]),
-            "--train-steps", str(TRAIN["train_steps"]),
-            "--concurrency", str(TRAIN["concurrency"]),
-            "--selfplay-workers", str(TRAIN["selfplay_workers"]),
-            "--replay-buffer", str(TRAIN["replay_buffer"]),
-            "--replay-window", str(TRAIN["replay_window"]),
-            "--sims", str(TRAIN["sims"]),
-            "--c-puct", str(TRAIN["c_puct"]),
-            "--dirichlet-alpha", str(TRAIN["dirichlet_alpha"]),
-            "--dirichlet-epsilon", str(TRAIN["dirichlet_epsilon"]),
-            "--draw-penalty", str(TRAIN["draw_penalty"]),
-            "--value-target", str(TRAIN["value_target"]),
-            "--value-q-ratio", str(TRAIN["value_q_ratio"]),
-            "--value-coef", str(TRAIN["value_coef"]),
-            "--policy-surprise-data-weight", str(TRAIN["policy_surprise_data_weight"]),
-            *wdl_args,
-            *resign_args,
-            "--syzygy-path", paths.tb_dir,
-            "--save-every", str(TRAIN["save_every"]),
-            "--gate-every", "0",
-            "--quick-eval-games", "0",
-            "--lr", str(TRAIN["lr"]),
-            "--lr-min", str(TRAIN["lr_min"]),
-            "--lr-total-iters", str(TRAIN["lr_total_iters"]),
-            "--lr-warmup-iters", str(TRAIN["lr_warmup_iters"]),
-            "--grad-clip", str(TRAIN["grad_clip"]),
-            "--move-temperature", str(TRAIN["move_temperature"]),
-            "--move-temperature-plies", str(TRAIN["move_temperature_plies"]),
-            "--random-opening-plies", str(TRAIN["random_opening_plies"]),
-            "--random-opening-probability", str(TRAIN["random_opening_probability"]),
-            "--checkpoint-dir", paths.ckpt_dir,
-            *resume_args,
-        ]
-        if reset_optimizer:
-            cmd.append("--reset-optimizer")
+        cmd = build_train_cmd(
+            paths,
+            TRAIN,
+            preset=preset,
+            resume_path=resume_path,
+            train_iterations=train_iterations,
+            reset_optimizer=reset_optimizer,
+        )
 
         print("repo:       ", paths.repo_dir)
         print("checkpoints:", paths.ckpt_dir)
@@ -196,7 +278,7 @@ def main() -> None:
         print("TRAIN:      ", TRAIN)
         if reset_optimizer:
             print("optimizer:  reset once (legacy checkpoint has no WDL head stamp)")
-        elif resume_args:
+        elif TRAIN["resume"] and os.path.exists(resume_path):
             print("optimizer:  resume saved Adam state")
         else:
             print("optimizer:  fresh training; no reset flag needed")

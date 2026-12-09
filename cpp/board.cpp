@@ -2,8 +2,10 @@
 
 #include "movegen.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -16,17 +18,17 @@ std::uint64_t Z_PIECE[12][64];
 std::uint64_t Z_CASTLING[16];
 std::uint64_t Z_EP[8];
 std::uint64_t Z_SIDE;
-bool zobrist_ready = false;
 
 void ensure_zobrist() {
-  if (zobrist_ready) return;
-  std::mt19937_64 rng(0xC0FFEEULL);
-  for (int p = 0; p < 12; ++p)
-    for (int s = 0; s < 64; ++s) Z_PIECE[p][s] = rng();
-  for (int i = 0; i < 16; ++i) Z_CASTLING[i] = rng();
-  for (int i = 0; i < 8; ++i) Z_EP[i] = rng();
-  Z_SIDE = rng();
-  zobrist_ready = true;
+  static std::once_flag flag;
+  std::call_once(flag, []() {
+    std::mt19937_64 rng(0xC0FFEEULL);
+    for (int p = 0; p < 12; ++p)
+      for (int s = 0; s < 64; ++s) Z_PIECE[p][s] = rng();
+    for (int i = 0; i < 16; ++i) Z_CASTLING[i] = rng();
+    for (int i = 0; i < 8; ++i) Z_EP[i] = rng();
+    Z_SIDE = rng();
+  });
 }
 
 int piece_z_index(Piece p) { return static_cast<int>(p) - 1; }
@@ -92,6 +94,7 @@ void Position::remove_piece(Square s) {
   type_bb_[type_of(p)] &= ~b;
   color_bb_[color_of(p)] &= ~b;
   occupied_ &= ~b;
+  if (type_of(p) == KING) king_sq_[color_of(p)] = NO_SQUARE;
   board_[s] = NO_PIECE;
 }
 
@@ -129,16 +132,23 @@ bool Position::set_fen(std::string_view fen) {
   if (!(ss >> half)) half = 0;
   if (!(ss >> full)) full = 1;
 
-  Square sq = 56;  // a8
+  int rank = 7;
+  int file = 0;
+  int white_kings = 0;
+  int black_kings = 0;
   for (char c : board) {
     if (c == '/') {
-      sq -= 16;
+      if (file != 8 || rank == 0) return false;
+      --rank;
+      file = 0;
       continue;
     }
     if (c >= '1' && c <= '8') {
-      sq += c - '0';
+      file += c - '0';
+      if (file > 8) return false;
       continue;
     }
+    if (file >= 8) return false;
     Piece p = NO_PIECE;
     switch (c) {
       case 'P': p = W_PAWN; break;
@@ -146,19 +156,20 @@ bool Position::set_fen(std::string_view fen) {
       case 'B': p = W_BISHOP; break;
       case 'R': p = W_ROOK; break;
       case 'Q': p = W_QUEEN; break;
-      case 'K': p = W_KING; break;
+      case 'K': p = W_KING; ++white_kings; break;
       case 'p': p = B_PAWN; break;
       case 'n': p = B_KNIGHT; break;
       case 'b': p = B_BISHOP; break;
       case 'r': p = B_ROOK; break;
       case 'q': p = B_QUEEN; break;
-      case 'k': p = B_KING; break;
+      case 'k': p = B_KING; ++black_kings; break;
       default: return false;
     }
-    if (sq < 0 || sq > 63) return false;
-    put_piece(p, sq);
-    ++sq;
+    put_piece(p, square_of(file, rank));
+    ++file;
   }
+  if (rank != 0 || file != 8 || white_kings != 1 || black_kings != 1) return false;
+  if (half < 0 || full < 1) return false;
 
   if (stm == "w") side_ = WHITE;
   else if (stm == "b") side_ = BLACK;
@@ -271,6 +282,7 @@ std::string Position::get_fen() const {
 }
 
 bool Position::is_attacked(Square s, Color by) const {
+  if (s < 0 || s >= 64) return false;
   Bitboard occ = occupied_;
   if (pawn_attacks_bb(~by, s) & pieces(by, PAWN)) return true;
   if (knight_attacks_bb(s) & pieces(by, KNIGHT)) return true;
@@ -292,6 +304,7 @@ Bitboard Position::attackers_to(Square s, Bitboard occ) const {
 }
 
 bool Position::in_check() const {
+  if (king_sq_[side_] == NO_SQUARE) return false;
   return is_attacked(king_sq_[side_], ~side_);
 }
 
@@ -450,6 +463,7 @@ void Position::make_move_impl(Move m, bool update_key_and_history) {
 }
 
 void Position::unmake_move() {
+  if (history_.empty()) return;
   Undo u = history_.back();
   history_.pop_back();
   Move m = u.move;
@@ -499,7 +513,7 @@ int Position::legal_moves(Move* out, int max_out) const {
 
 bool Position::is_legal(Move m) const {
   Move buf[256];
-  int n = generate_legal_moves(*this, buf, 256);
+  int n = std::min(generate_legal_moves(*this, buf, 256), 256);
   for (int i = 0; i < n; ++i)
     if (buf[i] == m) return true;
   return false;
@@ -521,7 +535,7 @@ Move Position::parse_uci(std::string_view uci) const {
     }
   }
   Move buf[256];
-  int n = generate_legal_moves(*this, buf, 256);
+  int n = std::min(generate_legal_moves(*this, buf, 256), 256);
   for (int i = 0; i < n; ++i) {
     if (buf[i].from() == from && buf[i].to() == to) {
       if (promo == NO_PIECE_TYPE) {
@@ -585,18 +599,16 @@ bool Position::has_insufficient_material() const {
   return has_insufficient_material(WHITE) && has_insufficient_material(BLACK);
 }
 
-bool Position::can_claim_fifty_moves() const {
+bool Position::can_claim_fifty_moves_with_moves(const Move* buf, int n) const {
   if (halfmove_ >= 100) {
     // Prefer other ends, but claim check itself is just the clock when used from outcome.
     return true;
   }
   if (halfmove_ >= 99) {
-    Move buf[256];
-    int n = generate_legal_moves(*this, buf, 256);
-    Position tmp = *this;
+    Position tmp = copy_without_history();
     for (int i = 0; i < n; ++i) {
       if (!tmp.is_zeroing(buf[i])) {
-        tmp.make_move(buf[i]);
+        tmp.make_move_transient(buf[i]);
         bool ok = tmp.halfmove_clock() >= 100;
         tmp.unmake_move();
         if (ok) return true;
@@ -606,44 +618,87 @@ bool Position::can_claim_fifty_moves() const {
   return false;
 }
 
-bool Position::can_claim_threefold_repetition() const {
+bool Position::can_claim_fifty_moves() const {
+  if (halfmove_ >= 100) return true;
+  if (halfmove_ < 99) return false;
+  Move buf[256];
+  int n = std::min(generate_legal_moves(*this, buf, 256), 256);
+  return can_claim_fifty_moves_with_moves(buf, n);
+}
+
+bool Position::can_claim_threefold_with_moves(const Move* buf, int n) const {
   // Match python-chess Board.can_claim_threefold_repetition.
   std::uint64_t cur = transposition_key();
-  std::vector<std::uint64_t> keys;
-  keys.push_back(cur);
+  std::uint64_t keys_stack[256];
+  std::vector<std::uint64_t> keys_heap;
+  std::uint64_t* keys = keys_stack;
+  size_t key_count = 0;
+  auto push_key = [&](std::uint64_t k) {
+    if (keys_heap.empty() && key_count < 256) {
+      keys_stack[key_count++] = k;
+    } else {
+      if (keys_heap.empty()) {
+        keys_heap.assign(keys_stack, keys_stack + key_count);
+      }
+      keys_heap.push_back(k);
+      keys = keys_heap.data();
+      key_count = keys_heap.size();
+    }
+  };
+
+  push_key(cur);
+  int cur_count = 1;
   for (int i = static_cast<int>(history_.size()) - 1; i >= 0; --i) {
     const Undo& u = history_[i];
     if (u.irreversible) break;
-    keys.push_back(u.key_before);
+    push_key(u.key_before);
+    if (u.key_before == cur) ++cur_count;
   }
+  if (cur_count >= 3) return true;
 
-  int count = 0;
-  for (auto k : keys)
-    if (k == cur) ++count;
-  if (count >= 3) return true;
+  // A 1-move threefold claim requires the resulting key to already appear >= 2
+  // times in `keys`. Fast-exit when no repeated key exists among reversible plies.
+  if (key_count < 2) return false;
+  bool has_repeat = false;
+  for (size_t i = 0; i < key_count && !has_repeat; ++i) {
+    const std::uint64_t ki = keys[i];
+    for (size_t j = i + 1; j < key_count; ++j) {
+      if (keys[j] == ki) {
+        has_repeat = true;
+        break;
+      }
+    }
+  }
+  if (!has_repeat) return false;
 
-  Move buf[256];
-  int n = generate_legal_moves(*this, buf, 256);
-  Position tmp = *this;
+  Position tmp = copy_without_history();
   for (int i = 0; i < n; ++i) {
     tmp.make_move(buf[i]);
     std::uint64_t k = tmp.transposition_key();
     int c = 0;
-    for (auto x : keys)
-      if (x == k) ++c;
+    for (size_t j = 0; j < key_count; ++j) {
+      if (keys[j] == k) ++c;
+    }
     tmp.unmake_move();
     if (c >= 2) return true;
   }
   return false;
 }
 
+bool Position::can_claim_threefold_repetition() const {
+  Move buf[256];
+  int n = std::min(generate_legal_moves(*this, buf, 256), 256);
+  return can_claim_threefold_with_moves(buf, n);
+}
+
 Outcome Position::outcome(bool claim_draw) const {
   Outcome o;
   Move buf[256];
-  int n = generate_legal_moves(*this, buf, 256);
+  int raw_n = generate_legal_moves(*this, buf, 256);
+  int n = std::min(raw_n, 256);
   bool check = in_check();
 
-  if (n == 0) {
+  if (raw_n == 0) {
     if (check) {
       o.termination = Termination::Checkmate;
       o.winner = static_cast<int>(~side_);
@@ -668,11 +723,11 @@ Outcome Position::outcome(bool claim_draw) const {
   }
 
   if (claim_draw) {
-    if (can_claim_fifty_moves()) {
+    if (can_claim_fifty_moves_with_moves(buf, n)) {
       o.termination = Termination::FiftyMoves;
       return o;
     }
-    if (can_claim_threefold_repetition()) {
+    if (can_claim_threefold_with_moves(buf, n)) {
       o.termination = Termination::ThreefoldRepetition;
       return o;
     }

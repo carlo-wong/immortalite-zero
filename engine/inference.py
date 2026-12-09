@@ -318,9 +318,20 @@ class CentralInferenceBroker:
             return
         max_wait = self.settings.max_wait_us / 1_000_000
         batch_deadline = time.monotonic() + max_wait
-        while time.monotonic() < batch_deadline:
+        coalesce = len(self.responses) > 1 and self.settings.max_wait_us > 0
+
+        def pending_count() -> int:
+            return sum(req.count for pending in self._pending.values() for req in pending)
+
+        while pending_count() < self.settings.max_batch_size:
+            remaining = batch_deadline - time.monotonic()
             try:
-                request = self.requests.get_nowait()
+                if coalesce:
+                    if remaining <= 0:
+                        break
+                    request = self.requests.get(timeout=remaining)
+                else:
+                    request = self.requests.get_nowait()
             except queue.Empty:
                 break
             self._pending[request.worker_id].append(request)

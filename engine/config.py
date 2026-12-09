@@ -13,6 +13,13 @@ class NetConfig:
     value_bins: int = 51
     # Optional terminal WDL head [W, D, L]; off preserves baseline checkpoints.
     wdl_head: bool = False
+    # v2 architecture knobs (defaults preserve 100% legacy checkpoint compatibility):
+    #   se_channels: 0 = plain ResBlock; >0 = KataGo-style Squeeze-and-Excitation
+    #   policy_head: "fc" (legacy 2048->4672) | "conv" (spatial 8x8x73 AlphaZero head)
+    #   value_head:  "fc" (legacy 512->128) | "gap" (spatial 512 + global avg pool -> 128)
+    se_channels: int = 0
+    policy_head: str = "fc"
+    value_head: str = "fc"
 
 
 @dataclass
@@ -32,6 +39,9 @@ class MCTSConfig:
     # claim_draw=True catches threefold/50-move draws inside search, but is
     # a bit more expensive than plain terminal checks.
     claim_draw: bool = True
+    # First-Play Urgency (FPU) reduction for unvisited children.
+    # <0 = legacy FPU (0.0); >=0 = clamp(parent_eval - fpu_reduction, -1, 1).
+    fpu_reduction: float = -1.0
 
 
 @dataclass
@@ -99,6 +109,12 @@ class TrainConfig:
     # KataGo-style write-time policy surprise weight alpha in [0, 1].
     # 0 = off (uniform). 0.5 = half uniform / half proportional to KL(target||prior).
     policy_surprise_data_weight: float = 0.0
+    # KataGo Playout Cap Randomization (self-play only; gates always disable):
+    # fast_sims=0 disables PCR. When fast_sims>0 and full_search_prob<1.0, each
+    # ply runs full sims_per_move with probability full_search_prob (with noise
+    # and sample recording) and fast_sims otherwise (no noise, not recorded).
+    fast_sims: int = 0
+    full_search_prob: float = 1.0
 
 
 @dataclass

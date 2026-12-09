@@ -16,7 +16,7 @@ import numpy as np
 import torch
 
 from .config import BeautyConfig, Config, MCTSConfig, NetConfig, TrainConfig
-from .encoding import POLICY_SIZE, board_to_planes
+from .encoding import NUM_INPUT_PLANES, POLICY_SIZE, board_to_planes, fill_planes_batch
 from .inference import (
     CentralInferenceBroker,
     InferenceSettings,
@@ -111,6 +111,7 @@ def _mcts_cfg_dict(cfg: Config) -> dict[str, Any]:
         "gumbel_c_scale": cfg.mcts.gumbel_c_scale,
         "draw_contempt": cfg.mcts.draw_contempt,
         "claim_draw": cfg.mcts.claim_draw,
+        "fpu_reduction": cfg.mcts.fpu_reduction,
     }
 
 
@@ -319,6 +320,7 @@ def play_game_gen(cfg: Config, simulations: int, *, add_noise: bool = True,
                   tablebase: Any | None = None,
                   source_iter: int = 0,
                   start_moves: list[str] | None = None,
+                  allow_pcr: bool = True,
                   ) -> Generator[EvalRequest, tuple[np.ndarray, float], GameResult]:
     board = chess.Board()
     mcts = MCTS(None, cfg.mcts)
@@ -331,6 +333,11 @@ def play_game_gen(cfg: Config, simulations: int, *, add_noise: bool = True,
     tablebase_draw = False
     low_value_streak = {chess.WHITE: 0, chess.BLACK: 0}
     last_root_value = 0.0
+    pcr_active = (
+        allow_pcr
+        and int(cfg.train.fast_sims) > 0
+        and float(cfg.train.full_search_prob) < 1.0
+    )
 
     if start_moves:
         for uci in start_moves:
@@ -350,8 +357,14 @@ def play_game_gen(cfg: Config, simulations: int, *, add_noise: bool = True,
             tablebase_draw = True
             break
 
+        is_full = True
+        if pcr_active:
+            is_full = random.random() < float(cfg.train.full_search_prob)
+        ply_sims = simulations if is_full else int(cfg.train.fast_sims)
+        ply_noise = add_noise and is_full
+
         search_turn = board.turn
-        search = mcts.search_gen(board, simulations=simulations, add_noise=add_noise)
+        search = mcts.search_gen(board, simulations=ply_sims, add_noise=ply_noise)
         req = next(search)
         while True:
             logits, value = yield EvalRequest(req, search_turn)
@@ -365,29 +378,30 @@ def play_game_gen(cfg: Config, simulations: int, *, add_noise: bool = True,
             break
 
         improved = result.improved_policy()
-        last_root_value = float(result.searched_root_q)
-        policy = np.zeros(POLICY_SIZE, dtype=np.float32)
-        for idx, p in zip(result.indices, improved):
-            policy[idx] = p
-        samples.append(Sample(
-            board_to_planes(board).astype(np.float16),
-            policy.astype(np.float16),
-            board.turn,
-            source_iter=source_iter,
-            root_q=last_root_value,
-            policy_surprise=_policy_surprise_from_result(result, improved),
-        ))
+        if is_full:
+            last_root_value = float(result.searched_root_q)
+            policy = np.zeros(POLICY_SIZE, dtype=np.float32)
+            for idx, p in zip(result.indices, improved):
+                policy[idx] = p
+            samples.append(Sample(
+                board_to_planes(board).astype(np.float16),
+                policy.astype(np.float16),
+                board.turn,
+                source_iter=source_iter,
+                root_q=last_root_value,
+                policy_surprise=_policy_surprise_from_result(result, improved),
+            ))
 
-        resign_enabled = cfg.train.resign_plies > 0 and cfg.train.resign_threshold >= -1.0
-        if resign_enabled and move_count >= cfg.train.resign_min_moves:
-            player = board.turn
-            if result.searched_root_q <= cfg.train.resign_threshold:
-                low_value_streak[player] += 1
-            else:
-                low_value_streak[player] = 0
-            if low_value_streak[player] >= cfg.train.resign_plies:
-                resigned_winner = not player
-                break
+            resign_enabled = cfg.train.resign_plies > 0 and cfg.train.resign_threshold >= -1.0
+            if resign_enabled and move_count >= cfg.train.resign_min_moves:
+                player = board.turn
+                if result.searched_root_q <= cfg.train.resign_threshold:
+                    low_value_streak[player] += 1
+                else:
+                    low_value_streak[player] = 0
+                if low_value_streak[player] >= cfg.train.resign_plies:
+                    resigned_winner = not player
+                    break
 
         if move_count < exploration_moves:
             probs = improved.astype(np.float64)
@@ -593,7 +607,8 @@ def _native_apply_search_result(
 
 
 def _native_actor_config(cfg: Config, simulations: int, add_noise: bool,
-                         exploration_moves: int) -> dict[str, Any]:
+                         exploration_moves: int, *, has_tablebase: bool = True,
+                         allow_pcr: bool = True) -> dict[str, Any]:
     return {
         "simulations": simulations,
         "max_game_moves": cfg.train.max_game_moves,
@@ -608,9 +623,11 @@ def _native_actor_config(cfg: Config, simulations: int, add_noise: bool,
         "move_temperature": cfg.train.move_temperature,
         "move_temperature_plies": cfg.train.move_temperature_plies,
         "exploration_moves": exploration_moves,
-        "tb_max_pieces": cfg.train.tb_max_pieces,
+        "tb_max_pieces": cfg.train.tb_max_pieces if has_tablebase else 0,
         "fast_mate_bonus": cfg.train.fast_mate_bonus,
         "add_noise": add_noise,
+        "fast_sims": int(cfg.train.fast_sims) if allow_pcr else 0,
+        "full_search_prob": float(cfg.train.full_search_prob) if allow_pcr else 1.0,
     }
 
 
@@ -644,7 +661,10 @@ def play_games_batched_native_actors(
     start_moves = _selfplay_start_moves(cfg, num_games)
     batch = native.GameActorBatch(
         num_games,
-        _native_actor_config(cfg, simulations, add_noise, exploration_moves),
+        _native_actor_config(
+            cfg, simulations, add_noise, exploration_moves,
+            has_tablebase=tablebase is not None,
+        ),
         _mcts_cfg_dict(cfg),
         int(np.random.randint(0, 2**31 - 1)),
         start_moves if start_moves is not None else None,
@@ -1046,7 +1066,12 @@ def play_games_batched(evaluator: NetEvaluator, cfg: Config, simulations: int,
             launched += 1
 
         boards = [state.pending.board for state in active]
-        logits_batch, values_batch = evaluator.evaluate_batch(boards)
+        if hasattr(evaluator, "evaluate_batch"):
+            logits_batch, values_batch = evaluator.evaluate_batch(boards)
+        else:
+            planes = np.empty((len(boards), NUM_INPUT_PLANES, 8, 8), dtype=np.float32)
+            fill_planes_batch(boards, planes)
+            logits_batch, values_batch = evaluator.evaluate_planes(planes)
         if on_step is not None:
             on_step(len(active))
 
@@ -1082,6 +1107,9 @@ def _config_to_dict(cfg: Config) -> dict:
             "filters": cfg.net.filters,
             "value_bins": cfg.net.value_bins,
             "wdl_head": bool(cfg.net.wdl_head),
+            "se_channels": int(cfg.net.se_channels),
+            "policy_head": str(cfg.net.policy_head),
+            "value_head": str(cfg.net.value_head),
         },
         "mcts": {
             "simulations": cfg.mcts.simulations,
@@ -1092,6 +1120,7 @@ def _config_to_dict(cfg: Config) -> dict:
             "gumbel_c_scale": cfg.mcts.gumbel_c_scale,
             "draw_contempt": cfg.mcts.draw_contempt,
             "claim_draw": cfg.mcts.claim_draw,
+            "fpu_reduction": float(cfg.mcts.fpu_reduction),
         },
         "beauty": {
             "enabled": cfg.beauty.enabled,
@@ -1133,6 +1162,8 @@ def _config_to_dict(cfg: Config) -> dict:
             "random_opening_plies": cfg.train.random_opening_plies,
             "random_opening_probability": cfg.train.random_opening_probability,
             "policy_surprise_data_weight": cfg.train.policy_surprise_data_weight,
+            "fast_sims": int(cfg.train.fast_sims),
+            "full_search_prob": float(cfg.train.full_search_prob),
         },
     }
 
@@ -1231,9 +1262,16 @@ def _selfplay_worker_run(payload: dict) -> tuple[
     first_moves: list[str] = []
     free_moves: list[str] = []
     games_done = payload.get("games_done")
+    pcr_active = int(cfg.train.fast_sims) > 0 and float(cfg.train.full_search_prob) < 1.0
+
     def _on_game(game: GameResult) -> None:
-        # Length metrics stay 1:1 with plies; surprise replication is train-only.
-        game_lengths.append(len(game.samples))
+        # Length metrics stay 1:1 with played plies (PCR only records full-search plies).
+        game_len = (
+            max(0, len(game.moves) - game.opening_prefix_plies)
+            if pcr_active
+            else len(game.samples)
+        )
+        game_lengths.append(game_len)
         train_samples = expand_samples_by_policy_surprise(
             game.samples, cfg.train.policy_surprise_data_weight,
         )
@@ -1332,6 +1370,9 @@ def _net_cfg_dict(net_cfg: NetConfig) -> dict:
         "filters": net_cfg.filters,
         "value_bins": net_cfg.value_bins,
         "wdl_head": bool(net_cfg.wdl_head),
+        "se_channels": int(net_cfg.se_channels),
+        "policy_head": str(net_cfg.policy_head),
+        "value_head": str(net_cfg.value_head),
     }
 
 
@@ -1663,7 +1704,9 @@ def play_match_batched_native_actors(
     batch = native.GameActorBatch(
         num_games,
         _native_actor_config(
-            cfg, simulations, add_noise=False, exploration_moves=exploration_moves
+            cfg, simulations, add_noise=False, exploration_moves=exploration_moves,
+            has_tablebase=tablebase is not None,
+            allow_pcr=False,
         ),
         _mcts_cfg_dict(cfg),
         seed,
@@ -1770,6 +1813,7 @@ def _run_match_games(
                 exploration_moves=exploration_moves,
                 tablebase=tablebase,
                 start_moves=opening_for_game(openings, game_idx),
+                allow_pcr=False,
             )
             active.append((gen, next(gen), a_is_white, game_idx))
             launched += 1

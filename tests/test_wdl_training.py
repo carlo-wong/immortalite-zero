@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import math
+import re
 from pathlib import Path
 
 import numpy as np
@@ -265,7 +266,7 @@ def _load_lightning_recipe(root: Path):
     return module
 
 
-def test_colab_and_lightning_recipes_enable_wdl_canary() -> None:
+def test_colab_and_lightning_recipes_wire_wdl_toggle() -> None:
     root = Path(__file__).resolve().parents[1]
     lightning_module = _load_lightning_recipe(root)
     lightning = (root / "lightning-ai" / "run_train.py").read_text(encoding="utf-8")
@@ -278,16 +279,25 @@ def test_colab_and_lightning_recipes_enable_wdl_canary() -> None:
     assert len(production_cells) == 1
     colab = production_cells[0]
 
-    assert lightning_module.TRAIN["wdl_head"] is True
-    assert lightning_module.TRAIN["wdl_coef"] == pytest.approx(0.25)
+    wdl_head = lightning_module.TRAIN["wdl_head"]
+    wdl_coef = lightning_module.TRAIN["wdl_coef"]
+    assert isinstance(wdl_head, bool)
+    assert isinstance(wdl_coef, float) and wdl_coef >= 0.0
+    if wdl_head is False:
+        assert wdl_coef == 0.0
+
+    head_match = re.search(r"'wdl_head':\s*(True|False)", colab)
+    coef_match = re.search(r"'wdl_coef':\s*([0-9]+(?:\.[0-9]+)?)", colab)
+    assert head_match is not None and coef_match is not None
+    assert (head_match.group(1) == "True") is wdl_head
+    assert float(coef_match.group(1)) == pytest.approx(wdl_coef)
+
     assert '"--wdl-head"' in lightning
-    assert '"--wdl-coef", str(TRAIN["wdl_coef"])' in lightning
-    assert "'wdl_head': True" in colab
-    assert "'wdl_coef': 0.25" in colab
-    assert (
-        'wdl_arg = f"--wdl-head --wdl-coef {TRAIN[\'wdl_coef\']}" '
-        "if TRAIN['wdl_head'] else ''"
-    ) in colab
+    assert '"--wdl-coef"' in lightning
+    assert "_needs_wdl_optimizer_reset" in lightning
+    assert "--reset-optimizer" in lightning
+    assert "--wdl-head" in colab
+    assert "--wdl-coef" in colab
     assert "_needs_wdl_optimizer_reset" in colab
     assert "RESET_OPTIMIZER = _needs_wdl_optimizer_reset(" in colab
     assert "reset_opt_arg = '--reset-optimizer' if RESET_OPTIMIZER else ''" in colab

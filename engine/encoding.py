@@ -207,8 +207,8 @@ def fill_planes_from_fen(fen: str, out: np.ndarray) -> None:
     Uses native ``fill_planes_from_fen`` when the extension is built; otherwise
     falls back to the python-chess path (oracle / evaluate / tests).
     """
-    if _NATIVE is not None and hasattr(_NATIVE, "fill_planes_from_fen"):
-        _NATIVE.fill_planes_from_fen(fen, out)
+    if _NATIVE is not None and hasattr(_NATIVE, "fill_planes_fen"):
+        np.copyto(out, _NATIVE.fill_planes_fen(fen))
         return
     board = chess.Board(fen)
     _write_board_planes(board, out)
