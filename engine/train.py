@@ -226,6 +226,26 @@ def _lr_for_iteration(cfg: Config, it: int) -> float:
     return min_lr + (peak_lr - min_lr) * cosine
 
 
+def _effective_train_steps(
+    configured_steps: int,
+    buffer_size: int,
+    target_buffer_size: int,
+) -> int:
+    """Scale train steps proportionally while a fresh/cold replay buffer fills.
+
+    Keeps expected presentations per buffered sample constant (``steps*B/M``)
+    during warm-up instead of hammering early iterations 7-30x on a few games.
+    Returns ``configured_steps`` unchanged once the buffer reaches target fill.
+    """
+    steps = max(0, int(configured_steps))
+    if steps == 0 or buffer_size <= 0:
+        return 0
+    if target_buffer_size <= 0 or buffer_size >= target_buffer_size:
+        return steps
+    fill_ratio = float(buffer_size) / float(target_buffer_size)
+    return max(1, min(steps, int(round(steps * fill_ratio))))
+
+
 def _positive_dirichlet_alpha(value: str) -> float:
     alpha = float(value)
     if alpha <= 0.0:
@@ -2461,8 +2481,8 @@ def main() -> None:
         else:
             print("warning: torch.compile is unavailable in this runtime; continuing without compile")
 
-    optimizer = torch.optim.Adam(net.parameters(), lr=cfg.train.learning_rate,
-                                 weight_decay=cfg.train.weight_decay)
+    optimizer = torch.optim.AdamW(net.parameters(), lr=cfg.train.learning_rate,
+                                  weight_decay=cfg.train.weight_decay)
     if (state is not None and isinstance(state, dict) and "optimizer" in state
             and not args.reset_optimizer):
         optimizer.load_state_dict(state["optimizer"])
@@ -2658,10 +2678,17 @@ def main() -> None:
             step_metrics: dict[str, list[float]] = {}
             step_rows: list[tuple[int, dict[str, float]]] = []
             t_train = time.time()
+            target_fill = min(cfg.train.replay_buffer_size, cfg.train.replay_window)
+            effective_train_steps = 0
             if len(buffer) >= cfg.train.batch_size:
                 # Snapshot buffer once; random.sample on a deque is O(N) per call.
                 sample_pool = list(buffer)
-                train_bar = tqdm(range(cfg.train.train_steps_per_iteration),
+                effective_train_steps = _effective_train_steps(
+                    cfg.train.train_steps_per_iteration,
+                    len(sample_pool),
+                    target_fill,
+                )
+                train_bar = tqdm(range(effective_train_steps),
                                  desc=f"iter {it} train", unit="step", leave=False)
                 for step in train_bar:
                     batch = random.sample(sample_pool, cfg.train.batch_size)
@@ -2799,7 +2826,7 @@ def main() -> None:
                 winrate_vs_prev=float("nan"),
                 learning_rate=current_lr,
                 games=cfg.train.games_per_iteration,
-                train_steps=cfg.train.train_steps_per_iteration,
+                train_steps=effective_train_steps,
                 batch_size=cfg.train.batch_size,
                 buffer_size=len(buffer),
                 termination_counts=dict(termination_counts),

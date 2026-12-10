@@ -64,7 +64,7 @@ Same as `lightning-ai/run_train.py` except workers **2** (Colab) vs **4** (Light
 | `replay_buffer` / `replay_window` | **150k** | ~24-iter rolling window (`--allow-cold-buffer` auto-applied only for iters `<= 25`) |
 | `draw_penalty` | **1/3** | football 3-1-0 shaping (gates use 0 contempt) |
 | `resign` | **False** | off |
-| `lr` / `lr_min` / `lr_total_iters` / `warmup` | **3e-4 → 1e-4 / 600 / 5** | fresh cosine schedule for v2 architecture |
+| `lr` / `lr_min` / `lr_total_iters` / `warmup` | **6e-5 → 2e-5 / 600 / 10** | post-distill cosine AdamW (steps auto-scale while buffer fills) |
 | `gate_games` / `gate_sims` / `gate_concurrency` | **256 / 100 / 256** | manual gates cells 6–7b only |
 | `gate_exploration_moves` / `gate_openings` | **0 / masters** | 128 prefix-free lines × both colors (=256) |
 | `save_every` | **10** | numbered snapshots (`ckpt_iter_0000.pt`, `0010`, …) |

@@ -305,3 +305,18 @@ def test_engine_train_v2_cli_smoke(tmp_path: Path) -> None:
     state = torch.load(ckpt_dir / "latest.pt", map_location="cpu")
     assert NetConfig(**state["net"]).policy_head == "conv"
     assert NetConfig(**state["net"]).se_channels == 4
+
+
+def test_effective_train_steps_scales_with_cold_buffer():
+    from engine.train import _effective_train_steps
+
+    assert _effective_train_steps(350, 0, 150_000) == 0
+    assert _effective_train_steps(0, 50_000, 150_000) == 0
+    # 6k / 150k = 4% -> 14 steps (keeps ~0.30 presentations/sample instead of 7.5x)
+    assert _effective_train_steps(350, 6_000, 150_000) == 14
+    assert _effective_train_steps(350, 75_000, 150_000) == 175
+    # At or above target buffer fill -> full configured steps
+    assert _effective_train_steps(350, 150_000, 150_000) == 350
+    assert _effective_train_steps(350, 200_000, 150_000) == 350
+    # Tiny buffer floors at 1 step
+    assert _effective_train_steps(350, 128, 150_000) == 1

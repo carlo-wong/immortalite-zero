@@ -105,7 +105,7 @@ Same recipe as Colab except `selfplay_workers=4` / `gate_workers=4` (Lightning T
 | `replay_buffer` / `replay_window` | **150k** (`--allow-cold-buffer` auto-set for iters `<= 25`) |
 | `gate_games` / `gate_sims` / `gate_concurrency` | **256** / **100** / **256** |
 | `gate_exploration_moves` / `gate_openings` | 0 / masters (128×2 colors) |
-| `lr` / `lr_min` / `lr_total_iters` / `warmup` | **3e-4 → 1e-4** cosine / **600** / **5** |
+| `lr` / `lr_min` / `lr_total_iters` / `warmup` | **6e-5 → 2e-5** cosine AdamW / **600** / **10** (steps scale with buffer fill) |
 | Training span | auto-stops at multiples of 20 (20, 40, …) |
 | `RESET_OPTIMIZER` | `False` |
 
