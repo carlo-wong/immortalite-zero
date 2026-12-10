@@ -320,3 +320,289 @@ def test_effective_train_steps_scales_with_cold_buffer():
     assert _effective_train_steps(350, 200_000, 150_000) == 350
     # Tiny buffer floors at 1 step
     assert _effective_train_steps(350, 128, 150_000) == 1
+
+
+def test_analyzer_v2_applies_v2_mcts_defaults_and_metadata(tmp_path: Path) -> None:
+    from engine.analyze import Analyzer
+
+    cfg = Config()
+    cfg.net = NetConfig(
+        blocks=2,
+        filters=16,
+        value_bins=11,
+        se_channels=4,
+        policy_head="conv",
+        value_head="gap",
+    )
+    net = ChessNet(cfg.net)
+    ckpt_path = str(tmp_path / "latest.pt")
+    save_checkpoint(net, cfg, ckpt_path, iteration=20)
+
+    # Default Analyzer applies v2 MCTS search parameters (c_puct=1.25, fpu_reduction=0.25).
+    analyzer = Analyzer(ckpt_path, device="cpu")
+    assert analyzer.checkpoint_meta["generation"] == "v2"
+    assert analyzer.checkpoint_meta["iteration"] == 20
+    assert analyzer.checkpoint_meta["arch"] == "2x16 SE-Conv-GAP"
+    assert analyzer.cfg.mcts.c_puct == pytest.approx(1.25)
+    assert analyzer.cfg.mcts.fpu_reduction == pytest.approx(0.25)
+
+    # Explicit cfg overrides are preserved.
+    custom = Config()
+    custom.mcts.c_puct = 1.5
+    custom.mcts.fpu_reduction = -1.0
+    analyzer_custom = Analyzer(ckpt_path, cfg=custom, device="cpu")
+    assert analyzer_custom.cfg.mcts.c_puct == pytest.approx(1.5)
+    assert analyzer_custom.cfg.mcts.fpu_reduction == pytest.approx(-1.0)
+
+
+class _CountingEvaluator:
+    def __init__(self, value: float = 0.15) -> None:
+        self.logits = np.random.default_rng(7).normal(size=POLICY_SIZE).astype(np.float32)
+        self.value = float(value)
+        self.eval_positions = 0
+
+    def evaluate_legal(
+        self,
+        planes: np.ndarray,
+        legal_indices: np.ndarray,
+        legal_offsets: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        n = int(planes.shape[0])
+        self.eval_positions += n
+        indices = np.asarray(legal_indices)
+        offsets = np.asarray(legal_offsets)
+        gathered = np.empty(len(indices), dtype=np.float32)
+        for row in range(n):
+            start, end = int(offsets[row]), int(offsets[row + 1])
+            gathered[start:end] = self.logits[indices[start:end]]
+        return gathered, np.full(n, self.value, dtype=np.float32)
+
+
+def test_subtree_reuse_cuts_evals_and_supports_pcr_zero_eval_fast_plies() -> None:
+    cfg = Config()
+    cfg.mcts.dirichlet_epsilon = 0.0
+    cfg.mcts.draw_contempt = 0.0
+    cfg.mcts.fpu_reduction = 0.25
+    cfg.train.tb_max_pieces = 0
+    cfg.train.max_game_moves = 10
+
+    ev_fresh = _CountingEvaluator()
+    cfg.train.reuse_tree = False
+    fresh = play_games_batched_native_actors(
+        ev_fresh, cfg, simulations=32, num_games=1, concurrency=1,
+        add_noise=False, exploration_moves=0,
+    )[0]
+
+    ev_reuse = _CountingEvaluator()
+    cfg.train.reuse_tree = True
+    reused = play_games_batched_native_actors(
+        ev_reuse, cfg, simulations=32, num_games=1, concurrency=1,
+        add_noise=False, exploration_moves=0,
+    )[0]
+
+    assert len(reused.moves) == 10
+    assert len(fresh.moves) == 10
+    # Reusing the chosen child's subtree avoids re-evaluating root + visited children.
+    assert ev_reuse.eval_positions < int(ev_fresh.eval_positions * 0.75)
+
+    # PCR with large full sims and small fast sims: fast plies immediately covered
+    # by carried visits must finish iteratively without errors or lost samples.
+    cfg.train.max_game_moves = 16
+    cfg.train.fast_sims = 4
+    cfg.train.full_search_prob = 0.35
+    ev_pcr = _CountingEvaluator()
+    pcr_games = play_games_batched_native_actors(
+        ev_pcr, cfg, simulations=32, num_games=4, concurrency=4,
+        add_noise=True, exploration_moves=4,
+    )
+    assert len(pcr_games) == 4
+    assert all(len(g.moves) > 0 for g in pcr_games)
+    assert sum(len(g.samples) for g in pcr_games) > 0
+
+
+def test_subtree_reuse_caps_counted_visits_on_noised_full_plies() -> None:
+    """When add_noise=True, at least half of sims must run after fresh root noise."""
+    cfg = Config()
+    cfg.mcts.dirichlet_epsilon = 0.25
+    cfg.mcts.draw_contempt = 0.0
+    cfg.train.tb_max_pieces = 0
+    cfg.train.max_game_moves = 4
+    cfg.train.reuse_tree = True
+
+    ev = _CountingEvaluator()
+    games = play_games_batched_native_actors(
+        ev, cfg, simulations=20, num_games=1, concurrency=1,
+        add_noise=True, exploration_moves=0,
+    )
+    assert len(games[0].moves) == 4
+    # Ply 0 runs 1 root + 20 sims = 21 evals; plies 1..3 each run at least 20 - 10 = 10 post-noise evals.
+    assert ev.eval_positions >= 21 + 3 * 10
+
+
+def test_subtree_reuse_respects_draw_contempt_guard() -> None:
+    """Subtrees containing draw terminals must not be reused when draw_contempt != 0."""
+    # After 5 plies (Nf3 Nf6 Ng1 Ng8 Nf3), Black plays g8f6; inside g8f6's subtree,
+    # White's f3g1 reaches a claimable 3-fold repetition draw terminal (via Black's f6g8).
+    rep_prefix = ["g1f3", "g8f6", "f3g1", "f6g8", "g1f3"]
+    b = chess.Board()
+    for u in rep_prefix:
+        b.push_uci(u)
+    idx_g8f6 = move_to_index(chess.Move.from_uci("g8f6"), b)
+    b.push_uci("g8f6")
+    idx_f3g1 = move_to_index(chess.Move.from_uci("f3g1"), b)
+    idx_a2a3 = move_to_index(chess.Move.from_uci("a2a3"), b)
+
+    def _run(draw_contempt: float, reuse_tree: bool) -> int:
+        ev = _CountingEvaluator(value=0.0)
+        ev.logits[:] = -10.0
+        ev.logits[idx_g8f6] = 10.0
+        ev.logits[idx_f3g1] = 8.0   # visited as claimable 3-fold draw terminal inside g8f6
+        ev.logits[idx_a2a3] = 8.5   # keeps game going after g8f6 so ply 2 searches
+        batch = _native.GameActorBatch(
+            1,
+            {
+                "simulations": 16,
+                "max_game_moves": len(rep_prefix) + 2,
+                "claim_draw": True,
+                "draw_contempt": draw_contempt,
+                "tb_max_pieces": 0,
+                "add_noise": False,
+                "exploration_moves": 0,
+                "reuse_tree": reuse_tree,
+            },
+            {
+                "simulations": 16,
+                "dirichlet_epsilon": 0.0,
+                "draw_contempt": draw_contempt,
+                "claim_draw": True,
+            },
+            42,
+            [rep_prefix],
+        )
+        out = np.empty((1, 20, 8, 8), dtype=np.float32)
+        while True:
+            ids, planes = batch.positions_needing_eval(out)
+            if len(ids):
+                li, lo = batch.pending_legal_csr()
+                lg, vals = ev.evaluate_legal(planes, li, lo)
+                batch.apply_eval_legal(ids, lg, lo, vals)
+            if batch.take_completed()["games"]:
+                break
+        return ev.eval_positions
+
+    # With draw_contempt != 0, g8f6 subtree contains draw terminal f3g1 -> reuse skipped.
+    assert _run(1.0 / 3.0, True) == _run(1.0 / 3.0, False)
+    # With draw_contempt == 0, draw values are 0.0 (sign-invariant) -> reuse succeeds.
+    assert _run(0.0, True) < _run(0.0, False)
+
+
+def test_dual_net_match_never_reuses_tree_between_opponents() -> None:
+    """play_match_batched_native_actors must force reuse_tree=False even when cfg enables it."""
+    cfg = Config()
+    cfg.mcts.dirichlet_epsilon = 0.0
+    cfg.mcts.draw_contempt = 0.0
+    cfg.train.tb_max_pieces = 0
+    cfg.train.max_game_moves = 8
+
+    net_a = ChessNet(NetConfig(blocks=1, filters=8, value_bins=11)).eval()
+    net_b = ChessNet(NetConfig(blocks=1, filters=8, value_bins=11)).eval()
+    with torch.no_grad():
+        for p in net_b.parameters():
+            p.add_(0.02)
+
+    cfg.train.reuse_tree = False
+    stats_off = play_match_batched_native_actors(
+        NetEvaluator(net_a, device="cpu"),
+        NetEvaluator(net_b, device="cpu"),
+        cfg,
+        simulations=8,
+        num_games=2,
+        concurrency=2,
+        exploration_moves=0,
+        base_seed=99,
+    )
+    cfg.train.reuse_tree = True
+    stats_on = play_match_batched_native_actors(
+        NetEvaluator(net_a, device="cpu"),
+        NetEvaluator(net_b, device="cpu"),
+        cfg,
+        simulations=8,
+        num_games=2,
+        concurrency=2,
+        exploration_moves=0,
+        base_seed=99,
+    )
+    assert stats_on.score == stats_off.score
+    assert stats_on.game_lengths == stats_off.game_lengths
+    assert stats_on.openings == stats_off.openings
+
+
+def test_channels_last_matches_nchw_and_resumes_adamw_checkpoint(tmp_path: Path) -> None:
+    """channels_last layout keeps checkpoint/optimizer compatibility and identical outputs."""
+    cfg = Config()
+    cfg.net = NetConfig(
+        blocks=2, filters=16, value_bins=11, se_channels=4, policy_head="conv", value_head="gap"
+    )
+    torch.manual_seed(11)
+    nchw_net = ChessNet(cfg.net).eval()
+    opt = torch.optim.AdamW(nchw_net.parameters(), lr=4e-5)
+    rng = np.random.default_rng(5)
+    batch = []
+    for _ in range(4):
+        pi = rng.random(POLICY_SIZE).astype(np.float32)
+        pi /= pi.sum()
+        batch.append(Sample(rng.random((20, 8, 8)).astype(np.float32), pi, True, value=0.2))
+    train_step(nchw_net, opt, batch, "cpu")
+    ckpt = str(tmp_path / "nchw.pt")
+    save_checkpoint(nchw_net, cfg, ckpt, iteration=40, optimizer=opt)
+
+    nhwc_net = ChessNet(cfg.net).to(memory_format=torch.channels_last)
+    state = torch.load(ckpt, map_location="cpu")
+    nhwc_net.load_state_dict(state["model"], strict=True)
+    nhwc_opt = torch.optim.AdamW(nhwc_net.parameters(), lr=4e-5)
+    nhwc_opt.load_state_dict(state["optimizer"])
+
+    nchw_net.eval()
+    nhwc_net.eval()
+    x = torch.randn(3, 20, 8, 8)
+    with torch.no_grad():
+        p1, v1 = nchw_net(x)
+        p2, v2 = nhwc_net(x.to(memory_format=torch.channels_last))
+    torch.testing.assert_close(p2, p1, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(v2, v1, atol=1e-5, rtol=1e-5)
+
+    # Resumed optimizer step on channels_last model succeeds with finite losses.
+    nhwc_net.train()
+    m = train_step(nhwc_net, nhwc_opt, batch, "cpu")
+    assert np.isfinite(m["policy_loss"])
+    assert np.isfinite(m["value_loss"])
+
+
+def test_engine_train_reuse_tree_cli_flag(tmp_path: Path) -> None:
+    ckpt_dir = tmp_path / "train_reuse"
+    cmd = [
+        sys.executable, "-m", "engine.train",
+        "--iterations", "1",
+        "--device", "cpu",
+        "--blocks", "2",
+        "--filters", "16",
+        "--se-channels", "4",
+        "--policy-head", "conv",
+        "--value-head", "gap",
+        "--games", "2",
+        "--concurrency", "2",
+        "--sims", "12",
+        "--fast-sims", "4",
+        "--full-search-prob", "0.5",
+        "--reuse-tree",
+        "--fpu-reduction", "0.25",
+        "--value-target", "q_z",
+        "--max-game-moves", "12",
+        "--train-steps", "2",
+        "--batch-size", "4",
+        "--checkpoint-dir", str(ckpt_dir),
+    ]
+    proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, check=True)
+    assert "reuse_tree=1" in proc.stdout
+    assert (ckpt_dir / "latest.pt").is_file()
+

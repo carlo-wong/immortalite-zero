@@ -52,6 +52,7 @@ struct GameActorBatch::Actor {
   Position board;
   std::vector<std::string> moves;
   std::unique_ptr<MctsSession> session;
+  std::unique_ptr<MctsSession::Node> reused_root;
   GameActorState state = GameActorState::Playing;
   std::vector<GameActorSample> samples;
   int move_count = 0;
@@ -125,24 +126,32 @@ GameActorBatch::GameActorBatch(int game_count, const GameActorConfig& actor_cfg,
 GameActorBatch::~GameActorBatch() = default;
 
 void GameActorBatch::advance(Actor& actor) {
-  if (actor.state == GameActorState::Completed) return;
-  const Outcome outcome = actor.board.outcome(actor_cfg_.claim_draw);
-  if (outcome.is_terminal()) {
-    actor.termination = termination_name(outcome);
-    actor.winner = outcome.winner;
-    complete(actor);
-    return;
+  while (actor.state != GameActorState::Completed) {
+    const Outcome outcome = actor.board.outcome(actor_cfg_.claim_draw);
+    if (outcome.is_terminal()) {
+      actor.termination = termination_name(outcome);
+      actor.winner = outcome.winner;
+      complete(actor);
+      return;
+    }
+    if (actor.move_count >= actor_cfg_.max_game_moves) {
+      actor.termination = "max_moves";
+      complete(actor);
+      return;
+    }
+    if (actor_cfg_.tb_max_pieces > 0 &&
+        popcount(actor.board.occupied()) <= actor_cfg_.tb_max_pieces) {
+      actor.state = GameActorState::NeedTablebase;
+      return;
+    }
+    start_ply_search(actor);
+    if (!actor.session || !actor.session->done()) {
+      return;
+    }
+    if (!finish_search_step(actor)) {
+      return;
+    }
   }
-  if (actor.move_count >= actor_cfg_.max_game_moves) {
-    actor.termination = "max_moves";
-    complete(actor);
-    return;
-  }
-  if (actor_cfg_.tb_max_pieces > 0 && popcount(actor.board.occupied()) <= actor_cfg_.tb_max_pieces) {
-    actor.state = GameActorState::NeedTablebase;
-    return;
-  }
-  start_ply_search(actor);
 }
 
 void GameActorBatch::start_ply_search(Actor& actor) {
@@ -157,8 +166,15 @@ void GameActorBatch::start_ply_search(Actor& actor) {
   const bool ply_noise = actor_cfg_.add_noise && is_full;
   // Copy the live board (with repetition / 50-move history) instead of
   // replaying start-FEN + full UCI list every ply.
-  actor.session = std::make_unique<MctsSession>(actor.board, ply_sims, mcts_cfg_,
-                                                ply_noise, actor.rng(), true);
+  if (actor_cfg_.reuse_tree && actor.reused_root) {
+    actor.session = std::make_unique<MctsSession>(
+        actor.board, std::move(actor.reused_root), ply_sims, mcts_cfg_,
+        ply_noise, actor.rng(), true);
+  } else {
+    actor.reused_root.reset();
+    actor.session = std::make_unique<MctsSession>(
+        actor.board, ply_sims, mcts_cfg_, ply_noise, actor.rng(), true);
+  }
   actor.state = GameActorState::NeedEval;
 }
 
@@ -197,6 +213,9 @@ void GameActorBatch::apply_tablebase(const std::vector<int>& actor_ids,
         break;
       case TablebaseOutcome::Unavailable:
         start_ply_search(actor);
+        if (actor.session && actor.session->done()) {
+          finish_search(actor);
+        }
         break;
     }
   }
@@ -287,12 +306,12 @@ void GameActorBatch::consume_pending_evals(const std::vector<int>& actor_ids) {
   });
 }
 
-void GameActorBatch::finish_search(Actor& actor) {
+bool GameActorBatch::finish_search_step(Actor& actor) {
   const MctsResult& result = actor.session->result();
   if (result.moves_uci.empty()) {
     actor.termination = "no_legal_moves";
     complete(actor);
-    return;
+    return false;
   }
   const auto improved = result.improved_policy(mcts_cfg_);
   if (actor.ply_is_full_search) {
@@ -322,7 +341,7 @@ void GameActorBatch::finish_search(Actor& actor) {
         actor.termination = "resign";
         actor.winner = ~player;
         complete(actor);
-        return;
+        return false;
       }
     }
   }
@@ -351,12 +370,23 @@ void GameActorBatch::finish_search(Actor& actor) {
   }
   const Move move = result.native_moves[chosen];
   if (move.null()) throw std::logic_error("MCTS returned illegal root move");
+  if (actor_cfg_.reuse_tree) {
+    actor.reused_root = actor.session->take_child_subtree(move);
+  } else {
+    actor.reused_root.reset();
+  }
   actor.board.make_move(move);
   actor.moves.push_back(result.moves_uci[chosen]);
   ++actor.move_count;
   actor.session.reset();
   actor.state = GameActorState::Playing;
-  advance(actor);
+  return true;
+}
+
+void GameActorBatch::finish_search(Actor& actor) {
+  if (finish_search_step(actor)) {
+    advance(actor);
+  }
 }
 
 void GameActorBatch::apply_eval(const std::vector<int>& actor_ids, const float* logits,
@@ -455,6 +485,7 @@ void GameActorBatch::complete(Actor& actor) {
     }
   }
   actor.session.reset();
+  actor.reused_root.reset();
   actor.state = GameActorState::Completed;
 }
 

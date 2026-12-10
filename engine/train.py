@@ -36,7 +36,7 @@ from .first_move_stats import (
     summarize_first_moves,
 )
 from .openings import diversity_move_uci
-from .network import ChessNet, NetEvaluator
+from .network import ChessNet, CudaBatchExecutor, NetEvaluator
 from .inference import InferenceSettings
 from .sprt import (
     ALPHA,
@@ -305,6 +305,8 @@ def train_step(net: ChessNet, optimizer, batch: list[Sample], device: str,
     model = _unwrap_module(net)
     with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_cuda):
         planes = torch.from_numpy(np.stack([s.planes for s in batch])).to(device).float()
+        if use_cuda:
+            planes = planes.to(memory_format=torch.channels_last)
         target_pi = torch.from_numpy(np.stack([s.policy for s in batch])).to(device).float()
         target_v = torch.tensor([s.value for s in batch], dtype=torch.float32, device=device)
 
@@ -2209,6 +2211,13 @@ def main() -> None:
         help="fraction of self-play games receiving the uniform-legal prefix "
              "(default 1.0 preserves all-games behavior)",
     )
+    parser.add_argument(
+        "--reuse-tree",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="reuse chosen child's MCTS subtree across consecutive self-play plies "
+             "(default: off; dual-net gates always disable)",
+    )
     args = parser.parse_args()
 
     # Fall back to CPU if CUDA was requested but isn't available in this runtime.
@@ -2286,6 +2295,8 @@ def main() -> None:
         raise ValueError("--full-search-prob must be > 0 when --fast-sims > 0")
     if args.fpu_reduction is not None:
         cfg.mcts.fpu_reduction = float(args.fpu_reduction)
+    if args.reuse_tree is not None:
+        cfg.train.reuse_tree = bool(args.reuse_tree)
     if args.c_puct is not None:
         if float(args.c_puct) <= 0.0:
             raise ValueError("--c-puct must be > 0")
@@ -2428,6 +2439,7 @@ def main() -> None:
         f"steps={cfg.train.train_steps_per_iteration} "
         f"sims={cfg.mcts.simulations} "
         f"fast_sims={cfg.train.fast_sims}@{cfg.train.full_search_prob:.2f} "
+        f"reuse_tree={int(cfg.train.reuse_tree)} "
         f"c_puct={cfg.mcts.c_puct:.3f} "
         f"fpu_reduction={cfg.mcts.fpu_reduction:.2f} "
         f"dirichlet_alpha={cfg.mcts.dirichlet_alpha:.3f} "
@@ -2476,6 +2488,7 @@ def main() -> None:
               f"(net: {cfg.net.blocks}x{cfg.net.filters} "
               f"wdl_head={int(cfg.net.wdl_head)})")
     if args.device.startswith("cuda"):
+        net = net.to(memory_format=torch.channels_last)
         if hasattr(torch, "compile"):
             net = torch.compile(net, dynamic=True)
         else:
@@ -2543,7 +2556,7 @@ def main() -> None:
             inference=InferenceSettings(
                 enabled=central_inference,
                 max_batch_size=max(160, cfg.train.selfplay_concurrency),
-                graph_buckets=(8, 16, 32, 64, 128, 160),
+                graph_buckets=CudaBatchExecutor.BUCKETS,
             ),
         )
 
@@ -2713,6 +2726,7 @@ def main() -> None:
             train_dt = time.time() - t_train
             _flush_step_metrics(cfg.train.checkpoint_dir, it, step_rows)
             net.eval()
+            evaluator.invalidate_graphs()
 
             save_checkpoint(net, cfg, os.path.join(cfg.train.checkpoint_dir, "latest.pt"), it,
                             optimizer=optimizer)

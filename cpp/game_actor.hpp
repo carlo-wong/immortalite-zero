@@ -32,6 +32,8 @@ struct GameActorConfig {
   // KataGo Playout Cap Randomization (0 = disabled, all plies run simulations).
   int fast_sims = 0;
   float full_search_prob = 1.0f;
+  // Reuse the chosen child's MCTS subtree across plies (self-play only).
+  bool reuse_tree = false;
 };
 
 struct TablebaseRequest {
@@ -90,6 +92,7 @@ class GameActorBatch {
   void start_ply_search(Actor& actor);
   void complete(Actor& actor);
   void finish_search(Actor& actor);
+  bool finish_search_step(Actor& actor);
   void begin_eval_validation();
   Actor& validate_pending_actor(int actor_id);
   void consume_pending_evals(const std::vector<int>& actor_ids);

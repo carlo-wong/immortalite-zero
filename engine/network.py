@@ -160,7 +160,7 @@ class ChessNet(nn.Module):
 class CudaBatchExecutor:
     """Run fixed-size CUDA graph buckets without changing model semantics."""
 
-    BUCKETS = (8, 16, 32, 64, 128, 160)
+    BUCKETS = (8, 16, 32, 64, 80, 128, 160)
 
     def __init__(
         self,
@@ -189,9 +189,21 @@ class CudaBatchExecutor:
         self._fallback_count = 0
         self._lane = 0
         self._host_lanes: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-        self._device_lanes: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        # Track a small fixed sentinel subset of tensors (first/last param + buffer)
+        # instead of scanning all 185+ parameters on every inference batch.
+        params = list(net.parameters())
+        buffers = list(net.buffers())
+        sentinels: list[torch.Tensor] = []
+        if params:
+            sentinels.append(params[0])
+            if len(params) > 1:
+                sentinels.append(params[-1])
+        if buffers:
+            sentinels.append(buffers[0])
+            if len(buffers) > 1:
+                sentinels.append(buffers[-1])
+        self._sentinel_tensors = tuple(sentinels)
         if self._cuda:
-            self._h2d_stream = torch.cuda.Stream(device=self.device)
             self._compute_stream = torch.cuda.Stream(device=self.device)
             self._h2d_done = (torch.cuda.Event(), torch.cuda.Event())
             self._compute_done = (torch.cuda.Event(), torch.cuda.Event())
@@ -209,8 +221,7 @@ class CudaBatchExecutor:
     def _weight_versions(self) -> tuple[int, ...]:
         return (
             int(self.net.training),
-            *(p._version for p in self.net.parameters()),
-            *(b._version for b in self.net.buffers()),
+            *(t._version for t in self._sentinel_tensors),
         )
 
     def _bucket_for(self, n: int) -> int | None:
@@ -224,10 +235,6 @@ class CudaBatchExecutor:
             torch.empty(shape, dtype=torch.float32, pin_memory=True),
             torch.empty(shape, dtype=torch.float32, pin_memory=True),
         )
-        self._device_lanes[bucket] = (
-            torch.empty(shape, dtype=torch.float32, device=self.device),
-            torch.empty(shape, dtype=torch.float32, device=self.device),
-        )
 
     def _capture_bucket(
         self, bucket: int
@@ -238,18 +245,21 @@ class CudaBatchExecutor:
         # Warm up allocations outside capture so the graph only contains inference.
         with torch.cuda.stream(self._compute_stream):
             with torch.autocast(device_type="cuda", dtype=torch.float16):
-                self.net(static_input)
+                x = static_input.to(memory_format=torch.channels_last)
+                self.net(x)
         torch.cuda.current_stream(self.device).wait_stream(self._compute_stream)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=self._compute_stream):
             with torch.autocast(device_type="cuda", dtype=torch.float16):
-                logits, value_logits = self.net(static_input)
+                x = static_input.to(memory_format=torch.channels_last)
+                logits, value_logits = self.net(x)
             values = self.net.value_from_logits(value_logits)
         return graph, static_input, logits, values
 
     def _eager(self, planes: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
         x = torch.from_numpy(planes).to(self.device)
         if self._cuda:
+            x = x.to(memory_format=torch.channels_last)
             with torch.autocast(device_type="cuda", dtype=torch.float16):
                 logits, value_logits = self.net(x)
         else:
@@ -270,31 +280,33 @@ class CudaBatchExecutor:
         lane = self._lane
         self._lane = 1 - lane
         host = self._host_lanes[bucket][lane]
-        device_input = self._device_lanes[bucket][lane]
-        host.zero_()
-        host[:n].copy_(torch.from_numpy(planes))
         h2d_done = self._h2d_done[lane]
         compute_done = self._compute_done[lane]
-        with torch.cuda.stream(self._h2d_stream):
-            device_input.copy_(host, non_blocking=True)
-            h2d_done.record(self._h2d_stream)
+        # Ensure any previous H2D from this pinned host lane has completed.
+        h2d_done.synchronize()
+        host[:n].copy_(torch.from_numpy(planes))
+        if n < bucket:
+            host[n:].zero_()
 
         try:
             captured = self._graphs.get(bucket)
+            versions = self._weight_versions()
             if (
                 captured is not None
-                and self._graph_weight_versions.get(bucket) != self._weight_versions()
+                and self._graph_weight_versions.get(bucket) != versions
             ):
                 self.invalidate_graphs()
                 captured = None
             if captured is None:
                 captured = self._capture_bucket(bucket)
                 self._graphs[bucket] = captured
-                self._graph_weight_versions[bucket] = self._weight_versions()
+                self._graph_weight_versions[bucket] = versions
             graph, static_input, logits, values = captured
             with torch.cuda.stream(self._compute_stream):
-                self._compute_stream.wait_event(h2d_done)
-                static_input.copy_(device_input)
+                # Stream FIFO order guarantees static_input is only overwritten
+                # after any prior graph.replay() on _compute_stream finishes.
+                static_input.copy_(host, non_blocking=True)
+                h2d_done.record(self._compute_stream)
                 graph.replay()
                 compute_done.record(self._compute_stream)
             torch.cuda.current_stream(self.device).wait_event(compute_done)
@@ -323,11 +335,18 @@ class NetEvaluator:
         self.graph_mode = graph_mode
         self.graph_buckets = tuple(graph_buckets)
         self._use_cuda_autocast = str(device).startswith("cuda")
+        if self._use_cuda_autocast and not hasattr(self.net, "_orig_mod"):
+            self.net.to(memory_format=torch.channels_last)
         self._batch_cap = 0
         self._planes_buf: np.ndarray | None = None
         self._host_input: torch.Tensor | None = None
         self._profile_cuda_events: tuple[torch.cuda.Event, ...] | None = None
         self._cuda_executor: CudaBatchExecutor | None = None
+
+    def invalidate_graphs(self) -> None:
+        """Discard any captured CUDA graphs (e.g. right after training updates)."""
+        if self._cuda_executor is not None:
+            self._cuda_executor.invalidate_graphs()
 
     def configure_cuda_graphs(
         self, graph_mode: str, graph_buckets: tuple[int, ...]
@@ -369,6 +388,7 @@ class NetEvaluator:
         """Return (policy_logits over POLICY_SIZE, value in [-1, 1])."""
         x = torch.from_numpy(board_to_planes(board)).unsqueeze(0).to(self.device)
         if self._use_cuda_autocast:
+            x = x.to(memory_format=torch.channels_last)
             with torch.autocast(device_type="cuda", dtype=torch.float16):
                 logits, value_logits = self.net(x)
         else:
@@ -390,6 +410,7 @@ class NetEvaluator:
         else:
             x = torch.from_numpy(self._planes_buf[:n]).to(self.device)
         if self._use_cuda_autocast:
+            x = x.to(memory_format=torch.channels_last)
             with torch.autocast(device_type="cuda", dtype=torch.float16):
                 logits, value_logits = self.net(x)
         else:
@@ -448,7 +469,7 @@ class NetEvaluator:
         elif self._use_cuda_autocast:
             if cuda_events:
                 h2d_start.record()
-            x = torch.from_numpy(contiguous).to(self.device)
+            x = torch.from_numpy(contiguous).to(self.device).to(memory_format=torch.channels_last)
             if cuda_events:
                 h2d_end.record()
                 forward_start.record()
@@ -550,8 +571,14 @@ class NetEvaluator:
         device = logits.device
         gather_t = torch.from_numpy(np.ascontiguousarray(linear_indices)).to(device)
         gathered_t = torch.take(logits, gather_t).float()
-        gathered = gathered_t.cpu().numpy()
-        values = value.float().cpu().numpy()
+        if self._use_cuda_autocast:
+            # Single D2H transfer + sync for both legal logits and values.
+            packed = torch.cat((gathered_t, value.reshape(-1).float())).cpu().numpy()
+            gathered = packed[:len(indices)]
+            values = packed[len(indices):]
+        else:
+            gathered = gathered_t.cpu().numpy()
+            values = value.float().cpu().numpy()
         if profile is not None:
             profile.add_seconds("network.legal_gather", time.perf_counter() - started)
             profile.add_count("network.legal_gather_calls")

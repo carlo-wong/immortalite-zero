@@ -115,6 +115,9 @@ class TrainConfig:
     # and sample recording) and fast_sims otherwise (no noise, not recorded).
     fast_sims: int = 0
     full_search_prob: float = 1.0
+    # Reuse the chosen child's MCTS subtree across consecutive self-play plies
+    # (native GameActorBatch only; dual-net gates always keep this disabled).
+    reuse_tree: bool = False
 
 
 @dataclass

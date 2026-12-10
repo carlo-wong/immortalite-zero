@@ -27,7 +27,7 @@ class InferenceSettings:
     pinned_buffers: int = 2
     use_cuda_streams: bool = True
     cuda_graphs: Literal["auto", "on", "off"] = "auto"
-    graph_buckets: tuple[int, ...] = (8, 16, 32, 64, 128, 160)
+    graph_buckets: tuple[int, ...] = (8, 16, 32, 64, 80, 128, 160)
     response_timeout_s: float = 120.0
 
 

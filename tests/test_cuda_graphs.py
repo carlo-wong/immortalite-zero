@@ -52,12 +52,15 @@ def test_custom_graph_buckets_and_broker_settings_are_wired() -> None:
     assert evaluator.configured == ("off", (4, 12))
 
 
-def test_default_buckets_cover_160() -> None:
-    """Concurrency-160 waves must hit a graph bucket, not fall to eager."""
+def test_default_buckets_cover_80_and_160() -> None:
+    """Both single-worker 80-game half-waves and full 160-game waves hit exact buckets."""
     assert InferenceSettings().max_batch_size == 160
+    assert 80 in InferenceSettings().graph_buckets
     assert 160 in InferenceSettings().graph_buckets
     assert CudaBatchExecutor.BUCKETS[-1] == 160
     executor = CudaBatchExecutor(_net(), "cpu", graph_mode="on")
+    assert executor._bucket_for(80) == 80
+    assert executor._bucket_for(81) == 128
     for n in (129, 160):
         assert executor._bucket_for(n) == 160
     assert executor._bucket_for(161) is None

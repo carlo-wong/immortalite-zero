@@ -122,13 +122,87 @@ MctsSession::MctsSession(const Position& root, int simulations, const MctsConfig
   begin_search_from_root();
 }
 
+void MctsSession::begin_search_from_reused_root(std::unique_ptr<Node> reused_root) {
+  if (!reused_root || !reused_root->expanded()) {
+    begin_search_from_root();
+    return;
+  }
+  path_board_ = root_board_;
+  root_turn_ = root_board_.side_to_move();
+  root_ = std::move(reused_root);
+  root_->move = NULL_MOVE;
+  clear_pending_legal();
+
+  auto [term, tval] = terminal_eval(*root_, root_board_);
+  if (term) {
+    root_value_ = tval;
+    collect_result();
+    done_ = true;
+    need_root_eval_ = false;
+    waiting_for_eval_ = false;
+    return;
+  }
+
+  root_value_ = root_->eval_value;
+  root_clean_priors_.clear();
+  int child_visits = 0;
+  for (auto& [idx, child] : root_->children) {
+    root_clean_priors_[idx] = child->prior;
+    child_visits += child->N;
+  }
+  if (add_noise_) {
+    add_dirichlet_noise(*root_);
+    // Cap counted reuse on noised (recorded) full-search plies so at least half
+    // of sims_target_ run after fresh root Dirichlet noise while keeping total
+    // root visits >= sims_target_.
+    sims_done_ = std::min(child_visits, sims_target_ / 2);
+  } else {
+    sims_done_ = std::min(child_visits, sims_target_);
+  }
+  reused_visits_ = static_cast<std::uint64_t>(sims_done_);
+  need_root_eval_ = false;
+  waiting_for_eval_ = false;
+  advance_after_expand();
+}
+
+MctsSession::MctsSession(const Position& root, std::unique_ptr<Node> reused_root, int simulations,
+                         const MctsConfig& cfg, bool add_noise, std::uint64_t rng_seed,
+                         bool use_rng_seed)
+    : cfg_(cfg),
+      sims_target_(simulations > 0 ? simulations : cfg.simulations),
+      add_noise_(add_noise),
+      rng_seed_(rng_seed),
+      use_rng_seed_(use_rng_seed),
+      root_board_(root) {
+  init_attack_tables();
+  init_zobrist();
+  begin_search_from_reused_root(std::move(reused_root));
+}
+
+std::unique_ptr<MctsSession::Node> MctsSession::take_child_subtree(Move move) {
+  if (!root_ || move.null()) return nullptr;
+  for (auto& [idx, child] : root_->children) {
+    (void)idx;
+    if (child && child->move == move) {
+      if (!child->expanded()) return nullptr;
+      // Draw contempt flips sign with root_turn_, so refuse reuse if any draw
+      // terminal contributed to this subtree under non-zero draw_contempt.
+      if (cfg_.draw_contempt != 0.0f && child->has_draw_terminal) return nullptr;
+      return std::move(child);
+    }
+  }
+  return nullptr;
+}
+
 std::pair<bool, float> MctsSession::terminal_eval(Node& node, const Position& board) {
   if (node.terminal_checked) return {node.is_terminal, node.terminal_value};
   Outcome o = board.outcome(cfg_.claim_draw);
   node.is_terminal = o.is_terminal();
   if (node.is_terminal) {
+    node.is_draw_terminal = (o.termination != Termination::Checkmate);
     node.terminal_value = value_from_outcome(o, board);
   } else {
+    node.is_draw_terminal = false;
     node.terminal_value = 0.0f;
   }
   node.terminal_checked = true;
@@ -270,11 +344,12 @@ void MctsSession::add_dirichlet_noise(Node& root) {
   }
 }
 
-void MctsSession::backup(float value) {
+void MctsSession::backup(float value, bool is_draw_terminal) {
   for (auto it = path_.rbegin(); it != path_.rend(); ++it) {
     Node* n = *it;
     n->N += 1;
     n->W += value;
+    if (is_draw_terminal) n->has_draw_terminal = true;
     value = -value;
   }
   for (int i = 0; i < path_depth_; ++i) path_board_.unmake_move();
@@ -313,7 +388,7 @@ void MctsSession::select_to_leaf() {
   }
 
   if (is_terminal) {
-    backup(terminal_value);
+    backup(terminal_value, node->is_draw_terminal);
     ++sims_done_;
     waiting_for_eval_ = false;
   } else {

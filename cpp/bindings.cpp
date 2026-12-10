@@ -176,6 +176,7 @@ class PyMctsSession {
     d["steps"] = stats.steps;
     d["simulations_completed"] = stats.simulations_completed;
     d["nodes_expanded"] = stats.nodes_expanded;
+    d["reused_visits"] = stats.reused_visits;
     return d;
   }
 
@@ -474,6 +475,7 @@ class PyGameActorBatch {
     get_i("tb_max_pieces", cfg.tb_max_pieces); get_f("fast_mate_bonus", cfg.fast_mate_bonus);
     get_b("add_noise", cfg.add_noise);
     get_i("fast_sims", cfg.fast_sims); get_f("full_search_prob", cfg.full_search_prob);
+    get_b("reuse_tree", cfg.reuse_tree);
     return cfg;
   }
 

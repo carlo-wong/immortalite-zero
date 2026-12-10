@@ -608,7 +608,7 @@ def _native_apply_search_result(
 
 def _native_actor_config(cfg: Config, simulations: int, add_noise: bool,
                          exploration_moves: int, *, has_tablebase: bool = True,
-                         allow_pcr: bool = True) -> dict[str, Any]:
+                         allow_pcr: bool = True, allow_reuse_tree: bool = True) -> dict[str, Any]:
     return {
         "simulations": simulations,
         "max_game_moves": cfg.train.max_game_moves,
@@ -628,6 +628,7 @@ def _native_actor_config(cfg: Config, simulations: int, add_noise: bool,
         "add_noise": add_noise,
         "fast_sims": int(cfg.train.fast_sims) if allow_pcr else 0,
         "full_search_prob": float(cfg.train.full_search_prob) if allow_pcr else 1.0,
+        "reuse_tree": bool(cfg.train.reuse_tree) if allow_reuse_tree else False,
     }
 
 
@@ -1164,6 +1165,7 @@ def _config_to_dict(cfg: Config) -> dict:
             "policy_surprise_data_weight": cfg.train.policy_surprise_data_weight,
             "fast_sims": int(cfg.train.fast_sims),
             "full_search_prob": float(cfg.train.full_search_prob),
+            "reuse_tree": bool(cfg.train.reuse_tree),
         },
     }
 
@@ -1197,8 +1199,10 @@ def _selfplay_worker_init(
     if central is None:
         net = ChessNet(NetConfig(**net_cfg_dict))
         net.to(device).eval()
-        if device.startswith("cuda") and hasattr(torch, "compile"):
-            net = torch.compile(net, dynamic=True)
+        if device.startswith("cuda"):
+            net = net.to(memory_format=torch.channels_last)
+            if hasattr(torch, "compile"):
+                net = torch.compile(net, dynamic=True)
         _WORKER_STATE["net"] = net
         _WORKER_STATE["device"] = device
         _WORKER_STATE["evaluator"] = NetEvaluator(net, device=device)
@@ -1707,6 +1711,7 @@ def play_match_batched_native_actors(
             cfg, simulations, add_noise=False, exploration_moves=exploration_moves,
             has_tablebase=tablebase is not None,
             allow_pcr=False,
+            allow_reuse_tree=False,
         ),
         _mcts_cfg_dict(cfg),
         seed,

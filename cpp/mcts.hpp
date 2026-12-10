@@ -57,10 +57,29 @@ struct MctsSessionStats {
   std::uint64_t steps = 0;
   std::uint64_t simulations_completed = 0;
   std::uint64_t nodes_expanded = 0;
+  std::uint64_t reused_visits = 0;
 };
 
 class MctsSession {
  public:
+  struct Node {
+    float prior = 0.0f;
+    Move move = NULL_MOVE;
+    int N = 0;
+    double W = 0.0;
+    float eval_value = 0.0f;
+    bool terminal_checked = false;
+    bool is_terminal = false;
+    bool is_draw_terminal = false;
+    bool has_draw_terminal = false;
+    float terminal_value = 0.0f;
+    // Insertion order = legal-move order (matches python-chess / Zero expand).
+    std::vector<std::pair<int, std::unique_ptr<Node>>> children;
+
+    double Q() const { return N > 0 ? W / N : 0.0; }
+    bool expanded() const { return !children.empty(); }
+  };
+
   // `fen` is the position to search. Optional `moves_from_fen` is applied first
   // (building repetition / 50-move history) when the true root is fen+moves.
   // For self-play with prior game history, pass the game's start FEN and the
@@ -74,7 +93,17 @@ class MctsSession {
   MctsSession(const Position& root, int simulations, const MctsConfig& cfg, bool add_noise,
               std::uint64_t rng_seed = 0, bool use_rng_seed = false);
 
+  // Reuse an expanded child subtree from the previous ply's search.
+  // Falls back to a fresh search if reused_root is null or unexpanded.
+  MctsSession(const Position& root, std::unique_ptr<Node> reused_root, int simulations,
+              const MctsConfig& cfg, bool add_noise, std::uint64_t rng_seed = 0,
+              bool use_rng_seed = false);
+
   bool done() const { return done_; }
+
+  // Detach the expanded subtree for `move` from the current root for next-ply
+  // reuse. Returns nullptr when unavailable or unsafe under non-zero draw_contempt.
+  std::unique_ptr<Node> take_child_subtree(Move move);
 
   // Returns number of positions needing eval (0 if done or waiting).
   // Writes planes into out_planes as (N, 20, 8, 8) row-major float32.
@@ -96,6 +125,7 @@ class MctsSession {
         steps_,
         static_cast<std::uint64_t>(sims_done_),
         nodes_expanded_,
+        reused_visits_,
     };
   }
   MctsConfig& config() { return cfg_; }
@@ -106,24 +136,8 @@ class MctsSession {
   std::vector<ExportedNode> export_tree(int max_depth = 32) const;
 
  private:
-  struct Node {
-    float prior = 0.0f;
-    Move move = NULL_MOVE;
-    int N = 0;
-    double W = 0.0;
-    float eval_value = 0.0f;
-    bool terminal_checked = false;
-    bool is_terminal = false;
-    float terminal_value = 0.0f;
-    // Insertion order = legal-move order (matches python-chess / Zero expand).
-    std::vector<std::pair<int, std::unique_ptr<Node>>> children;
-
-    double Q() const { return N > 0 ? W / N : 0.0; }
-    bool expanded() const { return !children.empty(); }
-  };
-
   void select_to_leaf();
-  void backup(float value);
+  void backup(float value, bool is_draw_terminal = false);
   void expand_from_eval(Node& node, const Position& board, const float* logits, float value);
   void expand_from_legal_eval(Node& node, const Position& board, const float* legal_logits,
                               float value);
@@ -132,6 +146,7 @@ class MctsSession {
   void cache_pending_legal_indices(const Position& board);
   void clear_pending_legal();
   void begin_search_from_root();
+  void begin_search_from_reused_root(std::unique_ptr<Node> reused_root);
   void add_dirichlet_noise(Node& root);
   std::pair<bool, float> terminal_eval(Node& node, const Position& board);
   float value_from_outcome(const Outcome& outcome, const Position& board) const;
@@ -165,6 +180,7 @@ class MctsSession {
   MctsResult result_;
   std::uint64_t steps_ = 0;
   std::uint64_t nodes_expanded_ = 0;
+  std::uint64_t reused_visits_ = 0;
 };
 
 }  // namespace immortalite
