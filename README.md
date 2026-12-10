@@ -67,11 +67,11 @@ python -m engine.train --iterations 1 --device cpu --light \
 
 Self-play uses native `MctsSession` + batched `evaluate_planes` when `engine._native` is available. Force Python MCTS with `IMMORTALITE_ZERO_FORCE_PYTHON=1` (alias: `IMMORTALITE_ONE_FORCE_PYTHON`).
 
-The analysis server auto-discovers `results/latest.pt`, then `checkpoints/latest.pt`, unless `IMMORTALITE_ZERO_CHECKPOINT` is set (alias: `IMMORTALITE_ONE_CHECKPOINT`). Optional: `IMMORTALITE_ZERO_DEVICE=cuda`.
+The analysis server auto-discovers `results/v2/latest.pt` (falling back to `results/v1/latest.pt`, `results/latest.pt`, then `checkpoints/latest.pt`), unless `IMMORTALITE_ZERO_CHECKPOINT` is set (alias: `IMMORTALITE_ONE_CHECKPOINT`). Optional: `IMMORTALITE_ZERO_DEVICE=cuda`.
 
 ```bash
 # Windows (PowerShell)
-$env:IMMORTALITE_ZERO_CHECKPOINT="results\latest.pt"
+$env:IMMORTALITE_ZERO_CHECKPOINT="results\v2\latest.pt"
 python -m uvicorn server.app:app --port 8000
 ```
 

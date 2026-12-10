@@ -2352,11 +2352,16 @@ async function refreshHealth() {
     const res = await fetch("/health");
     serverHealth = await res.json();
     const ck = serverHealth.trained
-      ? serverHealth.checkpoint.split(/[/\\]/).pop()
+      ? (serverHealth.checkpoint_label || serverHealth.checkpoint.split(/[/\\]/).pop())
       : "untrained";
-    $("cevalEngine").textContent = `local net · ${ck}`;
+    const iterTag =
+      serverHealth.trained && serverHealth.iteration != null
+        ? ` · iter ${serverHealth.iteration}`
+        : "";
+    const archTag = serverHealth.arch ? ` · ${serverHealth.arch}` : "";
+    $("cevalEngine").textContent = `local net · ${ck}${iterTag}`;
     $("footer").textContent =
-      `local net · ${ck} · encoding v${serverHealth.encoding_version}`;
+      `local net · ${ck}${iterTag}${archTag} · encoding v${serverHealth.encoding_version}`;
     $("evalBar").classList.toggle("untrained", !serverHealth.trained);
   } catch {
     $("cevalEngine").textContent = "local net";

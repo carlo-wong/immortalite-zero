@@ -6,6 +6,7 @@ import math
 import os
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
+from typing import Any
 
 import chess
 import numpy as np
@@ -17,17 +18,43 @@ from .mcts import MCTS, SearchResult
 from .network import ChessNet, NetEvaluator
 
 
+def _is_v2_net_cfg(net_cfg: NetConfig) -> bool:
+    return (
+        net_cfg.policy_head == "conv"
+        or int(net_cfg.se_channels) > 0
+        or net_cfg.value_head == "gap"
+    )
+
+
+def _describe_net_cfg(net_cfg: NetConfig) -> str:
+    parts = [f"{net_cfg.blocks}x{net_cfg.filters}"]
+    tags: list[str] = []
+    if int(net_cfg.se_channels) > 0:
+        tags.append("SE")
+    tags.append("Conv" if net_cfg.policy_head == "conv" else "FC")
+    if net_cfg.value_head == "gap":
+        tags.append("GAP")
+    if net_cfg.wdl_head:
+        tags.append("WDL")
+    parts.append("-".join(tags))
+    return " ".join(parts)
+
+
 def value_to_cp(q: float) -> int:
     """Map a value in [-1, 1] to centipawns (Leela-style logistic)."""
     q = max(-0.999, min(0.999, q))
     return int(round(111.7 * math.tan(1.5620688421 * q)))
 
 
-def load_evaluator(checkpoint_path: str | None, cfg: Config, device: str = "cpu") -> NetEvaluator:
+def _load_checkpoint(
+    checkpoint_path: str | None, cfg: Config, device: str = "cpu"
+) -> tuple[NetEvaluator, dict[str, Any]]:
     net_cfg = cfg.net
     state = None
     model_state = None
     strict_load = False
+    iteration: int | None = None
+    value_target: str | None = None
     if checkpoint_path and os.path.exists(checkpoint_path):
         state = torch.load(checkpoint_path, map_location=device)
         if isinstance(state, Mapping) and "model" in state:
@@ -40,6 +67,10 @@ def load_evaluator(checkpoint_path: str | None, cfg: Config, device: str = "cpu"
                 )
             if "net" in state:
                 net_cfg = NetConfig(**state["net"])  # rebuild matching architecture
+            if state.get("iteration") is not None:
+                iteration = int(state["iteration"])
+            if state.get("value_target") is not None:
+                value_target = str(state["value_target"])
             model_state = state["model"]
         elif isinstance(state, Mapping) and all(
             isinstance(key, str) and isinstance(value, torch.Tensor)
@@ -71,7 +102,19 @@ def load_evaluator(checkpoint_path: str | None, cfg: Config, device: str = "cpu"
                 if k in net_state and net_state[k].shape == v.shape
             }
             net.load_state_dict(matched, strict=False)
-    return NetEvaluator(net, device=device)
+    meta: dict[str, Any] = {
+        "iteration": iteration,
+        "value_target": value_target,
+        "generation": "v2" if _is_v2_net_cfg(net_cfg) else "v1",
+        "arch": _describe_net_cfg(net_cfg),
+        "net": asdict(net_cfg),
+    }
+    return NetEvaluator(net, device=device), meta
+
+
+def load_evaluator(checkpoint_path: str | None, cfg: Config, device: str = "cpu") -> NetEvaluator:
+    evaluator, _ = _load_checkpoint(checkpoint_path, cfg, device=device)
+    return evaluator
 
 
 @dataclass
@@ -96,8 +139,14 @@ class Analysis:
 class Analyzer:
     def __init__(self, checkpoint_path: str | None = None, cfg: Config | None = None,
                  device: str = "cpu"):
+        explicit_cfg = cfg is not None
         self.cfg = cfg or Config()
-        self.evaluator = load_evaluator(checkpoint_path, self.cfg, device)
+        self.evaluator, self.checkpoint_meta = _load_checkpoint(
+            checkpoint_path, self.cfg, device
+        )
+        if not explicit_cfg and self.checkpoint_meta["generation"] == "v2":
+            self.cfg.mcts.c_puct = 1.25
+            self.cfg.mcts.fpu_reduction = 0.25
         self.mcts = MCTS(self.evaluator, self.cfg.mcts)
 
     def analyze(self, board: chess.Board, multipv: int = 5,

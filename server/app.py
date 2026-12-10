@@ -27,7 +27,6 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from engine.analyze import Analyzer
-from engine.config import Config
 from engine.encoding import ENCODING_VERSION
 from engine._env import env_get
 
@@ -39,7 +38,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-_cfg = Config()
 _repo_root = pathlib.Path(__file__).resolve().parent.parent
 _default_checkpoint_candidates = (
     _repo_root / "results" / "v2" / "latest.pt",
@@ -66,7 +64,8 @@ _device = env_get(
     "IMMORTALITE_ONE_DEVICE",
     default="cpu",
 ) or "cpu"
-_analyzer = Analyzer(_checkpoint, _cfg, device=_device)
+_analyzer = Analyzer(_checkpoint, device=_device)
+_cfg = _analyzer.cfg
 _analyze_lock = threading.Lock()
 _book_lock = threading.Lock()
 
@@ -79,13 +78,32 @@ class AnalyzeRequest(BaseModel):
     moves: list[str] | None = None
 
 
+def _format_checkpoint_label(checkpoint_path: str | None) -> str:
+    if not checkpoint_path:
+        return "untrained"
+    path = pathlib.Path(checkpoint_path)
+    parent = path.parent.name
+    if parent in {"v1", "v2"}:
+        return f"{parent}/{path.name}"
+    return path.name
+
+
 def _checkpoint_status() -> dict:
     trained = bool(_checkpoint and os.path.exists(_checkpoint))
+    meta = _analyzer.checkpoint_meta
     return {
         "checkpoint": _checkpoint if trained else "untrained",
+        "checkpoint_label": _format_checkpoint_label(_checkpoint) if trained else "untrained",
         "trained": trained,
+        "iteration": meta.get("iteration") if trained else None,
+        "generation": meta.get("generation") if trained else None,
+        "arch": meta.get("arch"),
         "encoding_version": ENCODING_VERSION,
         "device": _device,
+        "mcts": {
+            "c_puct": _cfg.mcts.c_puct,
+            "fpu_reduction": _cfg.mcts.fpu_reduction,
+        },
     }
 
 
