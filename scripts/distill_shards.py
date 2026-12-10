@@ -39,7 +39,12 @@ if _ROOT not in sys.path:
 from engine.config import Config, NetConfig
 from engine.encoding import ENCODING_VERSION, NUM_INPUT_PLANES, POLICY_SIZE
 from engine.network import ChessNet
-from engine.train import _gaussian_value_targets, save_checkpoint
+from engine.train import (
+    DriveDisconnectedError,
+    _gaussian_value_targets,
+    _is_transport_disconnect,
+    save_checkpoint,
+)
 
 _SHARD_RE = re.compile(r"^samples_iter_(\d+)\.npz$")
 
@@ -71,30 +76,48 @@ def discover_shards(
     return found
 
 
-def _load_shard_arrays(path: str) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """Load raw float16 planes/policies and float32 values from one shard."""
-    try:
-        with np.load(path) as data:
-            enc = int(np.asarray(data["encoding_version"]).reshape(-1)[0]) if "encoding_version" in data else 1
-            if enc != ENCODING_VERSION:
-                return None
-            planes = np.asarray(data["planes"], dtype=np.float16)
-            policies = np.asarray(data["policies"], dtype=np.float16)
-            values = np.asarray(data["values"], dtype=np.float32)
-            if (
-                planes.ndim != 4
-                or planes.shape[1:] != (NUM_INPUT_PLANES, 8, 8)
-                or policies.ndim != 2
-                or policies.shape[1] != POLICY_SIZE
-                or values.ndim != 1
-                or not (planes.shape[0] == policies.shape[0] == values.shape[0])
-                or planes.shape[0] == 0
-            ):
-                return None
-            return planes, policies, values
-    except Exception as exc:
-        print(f"warning: skipping unreadable shard {os.path.basename(path)}: {exc}")
-        return None
+def _load_shard_arrays(path: str, retries: int = 2) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Load raw float16 planes/policies and float32 values from one shard.
+
+    Retries brief Drive FUSE blips and fails closed with DriveDisconnectedError
+    on Errno 107 / ENOTCONN instead of silently skipping shards.
+    """
+    attempts = max(1, int(retries) + 1)
+    for attempt in range(attempts):
+        try:
+            with np.load(path) as data:
+                enc = int(np.asarray(data["encoding_version"]).reshape(-1)[0]) if "encoding_version" in data else 1
+                if enc != ENCODING_VERSION:
+                    return None
+                planes = np.asarray(data["planes"], dtype=np.float16)
+                policies = np.asarray(data["policies"], dtype=np.float16)
+                values = np.asarray(data["values"], dtype=np.float32)
+                if (
+                    planes.ndim != 4
+                    or planes.shape[1:] != (NUM_INPUT_PLANES, 8, 8)
+                    or policies.ndim != 2
+                    or policies.shape[1] != POLICY_SIZE
+                    or values.ndim != 1
+                    or not (planes.shape[0] == policies.shape[0] == values.shape[0])
+                    or planes.shape[0] == 0
+                ):
+                    return None
+                return planes, policies, values
+        except OSError as exc:
+            if _is_transport_disconnect(exc):
+                if attempt + 1 < attempts:
+                    time.sleep(0.1 * (attempt + 1))
+                    continue
+                raise DriveDisconnectedError(
+                    f"Drive disconnected while reading {os.path.basename(path)} ({exc}). "
+                    "Disconnect and delete runtime in Colab, remount Drive, and re-run."
+                ) from exc
+            print(f"warning: skipping unreadable shard {os.path.basename(path)}: {exc}")
+            return None
+        except Exception as exc:
+            print(f"warning: skipping unreadable shard {os.path.basename(path)}: {exc}")
+            return None
+    return None
 
 
 def _cosine_lr(step: int, total_steps: int, peak_lr: float, min_lr: float, warmup_steps: int) -> float:
