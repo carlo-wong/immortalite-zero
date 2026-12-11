@@ -78,13 +78,23 @@ class SearchResult:
         return float(self.root_value)
 
     def improved_policy(self) -> np.ndarray:
-        """Gumbel completed-Q improved policy over the considered moves."""
-        max_n = self.visits.max() if self.visits.size else 0.0
+        """Gumbel completed-Q improved policy (v_mix completion, raw Q scale)."""
+        if self.visits.size == 0:
+            return np.empty(0, dtype=np.float64)
+        visits = self.visits
+        max_n = float(visits.max())
+        sum_n = float(visits.sum())
+        visited = visits > 0.0
+        v_mix = float(self.root_value)
+        if sum_n > 0.0 and bool(np.any(visited)):
+            vp = np.maximum(self.clean_priors[visited], 0.0)
+            vp_sum = float(vp.sum())
+            if vp_sum > 0.0:
+                q_vis = float(np.dot(vp, self.q_values[visited]) / vp_sum)
+                v_mix = (float(self.root_value) + sum_n * q_vis) / (1.0 + sum_n)
         sigma = (self._cfg.gumbel_c_visit + max_n) * self._cfg.gumbel_c_scale
-        q = self.q_values
-        q_span = float(q.max() - q.min())
-        q_norm = (q - q.min()) / q_span if q_span > 0 else np.zeros_like(q)
-        logits = np.log(np.clip(self.clean_priors, 1e-9, None)) + sigma * q_norm
+        completed_q = np.where(visited, self.q_values, v_mix)
+        logits = np.log(np.clip(self.clean_priors, 1e-9, None)) + sigma * (completed_q - v_mix)
         return _softmax(logits)
 
     def best_move(self) -> chess.Move:

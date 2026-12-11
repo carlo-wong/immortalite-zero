@@ -19,7 +19,7 @@ struct MctsConfig {
   float dirichlet_alpha = 0.3f;
   float dirichlet_epsilon = 0.25f;
   float gumbel_c_visit = 50.0f;
-  float gumbel_c_scale = 0.1f;
+  float gumbel_c_scale = 0.25f;
   float draw_contempt = 1.0f / 3.0f;
   bool claim_draw = true;
   // First-Play Urgency (FPU) reduction for unvisited children.

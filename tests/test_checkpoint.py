@@ -553,3 +553,30 @@ def test_legacy_shard_singular_keys_match_plural_keys(tmp_path) -> None:
     assert singular[0].player is plural[0].player is False
     assert singular[0].value == plural[0].value == pytest.approx(-0.25)
     assert singular[0].source_iter == plural[0].source_iter == 0
+
+
+def test_warm_replay_buffer_ignores_value_target_mismatch_during_cutover_resume(
+    tmp_path,
+) -> None:
+    """Resuming mid-cutover (e.g. 4 new root_q shards + 12 old q_z shards) must not trip FUSE guard."""
+    ckpt_dir = str(tmp_path)
+    for it in range(49, 61):
+        s = _fake_sample()
+        s.source_iter = it
+        _save_sample_shard(ckpt_dir, it, [s], value_target="q_z")
+    for it in range(61, 65):
+        s = _fake_sample()
+        s.source_iter = it
+        _save_sample_shard(ckpt_dir, it, [s], value_target="root_q")
+
+    buf: deque[Sample] = deque(maxlen=100)
+    loaded = _warm_replay_buffer(
+        buf,
+        ckpt_dir,
+        replay_window=100,
+        expected_value_target="root_q",
+        max_source_iter=64,
+    )
+    assert loaded == 4
+    assert [s.source_iter for s in buf] == [61, 62, 63, 64]
+

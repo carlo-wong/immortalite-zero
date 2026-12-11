@@ -40,11 +40,11 @@ TRAIN = {
     "se_channels": 32,
     "policy_head": "conv",
     "value_head": "gap",
-    # KataGo Playout Cap Randomization: 35% full 320-sim plies (recorded + noise),
-    # 65% fast 48-sim plies (avg ~143.2 sims/ply; gates always disable PCR).
-    "sims": 320,  # full-search self-play; gate stays 100
-    "fast_sims": 48,
-    "full_search_prob": 0.35,
+    # Uniform 200-sim self-play (PCR off): ~3x more unique positions/iter (~16k),
+    # ~9.4-iter fresh replay window, zero 48-sim blunder noise.
+    "sims": 200,  # uniform self-play; gate stays 100
+    "fast_sims": 0,
+    "full_search_prob": 1.0,
     "reuse_tree": False,  # off: reused N/Q corrupts Dirichlet + Gumbel sigma and PCR fast plies
     "fpu_reduction": 0.25,  # relative FPU: clamp(parent_eval - 0.25, -1, 1)
     "c_puct": 1.25,  # post-500 search retune; gates keep Config default 1.5
@@ -52,16 +52,16 @@ TRAIN = {
     "dirichlet_epsilon": 0.25,
     "gate_sims": 100,  # manual gate (run_gate.py / run_train_and_gate.py) only
     "games": 160,
-    "train_steps": 350,  # ~7.2x reuse ratio on ~6.2k PCR samples/iter
+    "train_steps": 600,  # ~4.8x reuse ratio on ~16k samples/iter (buffer-scaled during refill)
     "concurrency": 160,
     "selfplay_workers": 4,  # Lightning T4 vCPUs; CUDA central inference auto-enables
     "replay_buffer": 150_000,
     "replay_window": 150_000,
     "draw_penalty": 1 / 3,
-    # Soft Q+Z blend: 50% 320-sim root Q + 50% true game outcome z.
-    "value_target": "q_z",
+    # Clean per-ply 200-sim MCTS root Q (no 48-sim outcome-z noise).
+    "value_target": "root_q",
     "value_q_ratio": 0.5,
-    "value_coef": 1.0,
+    "value_coef": 0.5,  # balance 51-bin HL-Gauss trunk gradients 1:1 with policy
     "wdl_head": False,
     "wdl_coef": 0.0,
     "policy_surprise_data_weight": 0.0,
@@ -78,7 +78,7 @@ TRAIN = {
     "lr_min": 2e-5,
     "lr_total_iters": 600,
     "lr_warmup_iters": 10,
-    "grad_clip": 25.0,
+    "grad_clip": 10.0,
     "move_temperature": 4.0,
     "move_temperature_plies": 10,
     "random_opening_plies": 1,
@@ -235,7 +235,9 @@ def build_train_cmd(
         cmd.append("--reset-optimizer")
     if train_cfg["resume"] and os.path.exists(resume_path):
         state = torch.load(resume_path, map_location="cpu")
-        if int(state.get("iteration", -1)) + 1 <= 25:
+        next_iter = int(state.get("iteration", -1)) + 1
+        # Allow buffer fill-up during early v2 warm-up (<=25) and v2.1 root_q cutover (61..70).
+        if next_iter <= 25 or (61 <= next_iter <= 70):
             cmd.append("--allow-cold-buffer")
     return cmd
 

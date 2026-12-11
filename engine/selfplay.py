@@ -1965,12 +1965,18 @@ def play_match_parallel(
         "filters": net_cfg_a.filters,
         "value_bins": net_cfg_a.value_bins,
         "wdl_head": bool(net_cfg_a.wdl_head),
+        "se_channels": int(net_cfg_a.se_channels),
+        "policy_head": str(net_cfg_a.policy_head),
+        "value_head": str(net_cfg_a.value_head),
     }
     net_cfg_b_dict = {
         "blocks": net_cfg_b.blocks,
         "filters": net_cfg_b.filters,
         "value_bins": net_cfg_b.value_bins,
         "wdl_head": bool(net_cfg_b.wdl_head),
+        "se_channels": int(net_cfg_b.se_channels),
+        "policy_head": str(net_cfg_b.policy_head),
+        "value_head": str(net_cfg_b.value_head),
     }
 
     payloads = []

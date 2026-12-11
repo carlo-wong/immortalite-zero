@@ -185,6 +185,29 @@ def test_fpu_reduction_cpp_python_parity(fpu_reduction: float) -> None:
     assert np.allclose(native_res.q_values, py_res.q_values, atol=1e-5)
     assert np.allclose(native_res.improved_policy(), py_res.improved_policy(), atol=1e-5)
 
+    # Also verify C++ MctsResult::improved_policy() directly (not via SearchResult wrapper).
+    from engine import _native
+    from engine.mcts import _board_root_fen_and_moves
+
+    fen, moves = _board_root_fen_and_moves(board)
+    sess = _native.MctsSession(
+        fen, 24,
+        {
+            "simulations": 24, "c_puct": 1.25, "dirichlet_alpha": 0.3,
+            "dirichlet_epsilon": 0.25, "gumbel_c_visit": 50.0, "gumbel_c_scale": cfg.gumbel_c_scale,
+            "draw_contempt": 0.0, "claim_draw": True, "fpu_reduction": fpu_reduction,
+        },
+        False, moves or None,
+    )
+    while not sess.done():
+        planes = sess.positions_needing_eval()
+        if planes.shape[0] == 0:
+            break
+        logits, values = ev.evaluate_planes(np.asarray(planes, dtype=np.float32))
+        sess.apply_eval(logits, values)
+    cpp_imp = np.asarray(sess.result()["improved_policy"], dtype=np.float64)
+    assert np.allclose(cpp_imp, py_res.improved_policy(), atol=1e-6)
+
 
 def test_pcr_native_and_python_records_only_full_plies() -> None:
     torch.manual_seed(99)
@@ -605,4 +628,81 @@ def test_engine_train_reuse_tree_cli_flag(tmp_path: Path) -> None:
     proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, check=True)
     assert "reuse_tree=1" in proc.stdout
     assert (ckpt_dir / "latest.pt").is_file()
+
+
+def test_improved_policy_vmix_prevents_unvisited_boost_on_optimistic_root() -> None:
+    """When root_value is overoptimistic, unvisited moves must use v_mix (never beat best visited)."""
+    from engine._python_mcts import SearchResult, _Node
+
+    cfg = MCTSConfig(gumbel_c_visit=50.0, gumbel_c_scale=0.1)
+    board = chess.Board()
+    moves = list(board.legal_moves)[:4]
+    # Best visited move Q=+0.10 (N=100), second visited Q=-0.60 (N=10), two unvisited
+    # moves with raw q_values=root_value=+0.35 (overoptimistic root eval).
+    res = SearchResult(
+        moves=moves,
+        indices=[0, 1, 2, 3],
+        visits=np.array([100.0, 10.0, 0.0, 0.0], dtype=np.float64),
+        q_values=np.array([0.10, -0.60, 0.35, 0.35], dtype=np.float64),
+        priors=np.array([0.40, 0.30, 0.15, 0.15], dtype=np.float64),
+        clean_priors=np.array([0.40, 0.30, 0.15, 0.15], dtype=np.float64),
+        root_value=0.35,
+        _root=_Node(0.0),
+        _board=board,
+        _cfg=cfg,
+    )
+    pi = res.improved_policy()
+    assert np.isclose(pi.sum(), 1.0)
+    # Best visited move must dominate; unvisited moves must stay far below it.
+    assert pi[0] > 0.85
+    assert pi[2] < 0.08 and pi[3] < 0.08
+    # Visited blunder must be heavily suppressed.
+    assert pi[1] < 1e-3
+
+
+def test_improved_policy_raw_q_is_blunder_invariant_and_quiet_calibrated() -> None:
+    """Raw-Q completed-Q is invariant to blunder outliers and does not collapse quiet positions."""
+    from engine._python_mcts import SearchResult, _Node
+
+    cfg = MCTSConfig(gumbel_c_visit=50.0, gumbel_c_scale=0.1)
+    board = chess.Board()
+    moves = list(board.legal_moves)[:3]
+    priors = np.array([0.45, 0.45, 0.10], dtype=np.float64)
+    visits = np.array([60.0, 40.0, 5.0], dtype=np.float64)
+
+    # Quiet position: 0.02 Q gap between moves 0 and 1 must stay smooth (not one-hot).
+    quiet = SearchResult(
+        moves=moves,
+        indices=[0, 1, 2],
+        visits=visits,
+        q_values=np.array([0.02, 0.00, 0.00], dtype=np.float64),
+        priors=priors,
+        clean_priors=priors,
+        root_value=0.01,
+        _root=_Node(0.0),
+        _board=board,
+        _cfg=cfg,
+    )
+    pi_quiet = quiet.improved_policy()
+    # With sigma = 11.0 and dQ = 0.02, ratio pi[0]/pi[1] == exp(0.22) ~= 1.246.
+    assert np.isclose(pi_quiet[0] / pi_quiet[1], np.exp(11.0 * 0.02), rtol=1e-6)
+    assert pi_quiet[0] < 0.65
+
+    # Adding a catastrophic -1.0 blunder on move 2 must leave pi[0]/pi[1] bit-for-bit identical!
+    with_blunder = SearchResult(
+        moves=moves,
+        indices=[0, 1, 2],
+        visits=visits,
+        q_values=np.array([0.02, 0.00, -1.00], dtype=np.float64),
+        priors=priors,
+        clean_priors=priors,
+        root_value=0.01,
+        _root=_Node(0.0),
+        _board=board,
+        _cfg=cfg,
+    )
+    pi_blunder = with_blunder.improved_policy()
+    assert np.isclose(pi_blunder[0] / pi_blunder[1], pi_quiet[0] / pi_quiet[1], rtol=1e-6)
+    assert pi_blunder[2] < 1e-4
+
 

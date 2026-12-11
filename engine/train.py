@@ -359,6 +359,8 @@ def train_step(net: ChessNet, optimizer, batch: list[Sample], device: str,
         log_probs_f = log_probs.float()
         value_f = value.float()
         policy_entropy = -(probs * log_probs_f).sum(dim=1).mean()
+        target_entropy = -(target_pi * target_pi.clamp_min(1e-12).log()).sum(dim=1).mean()
+        policy_kl = (policy_loss.float() - target_entropy).clamp_min(0.0)
         value_sign_acc = (torch.sign(value_f) == torch.sign(target_v)).float().mean()
         policy_top1_agree = (torch.argmax(logits, dim=1) == torch.argmax(target_pi, dim=1)).float().mean()
 
@@ -376,6 +378,7 @@ def train_step(net: ChessNet, optimizer, batch: list[Sample], device: str,
 
     return {
         "policy_loss": float(policy_loss.item()),
+        "policy_kl": float(policy_kl.item()),
         "value_loss": float(value_loss.item()),
         "policy_entropy": float(policy_entropy.item()),
         "value_sign_acc": float(value_sign_acc.item()),
@@ -1868,6 +1871,30 @@ class DriveDisconnectedError(RuntimeError):
     """Colab/Drive FUSE transport died while reading replay shards."""
 
 
+def _is_incompatible_shard(
+    path: str,
+    *,
+    expected_value_target: str | None = None,
+) -> bool:
+    """True iff *path* is readable but intentionally skipped for schema/recipe cutover."""
+    try:
+        with np.load(path) as data:
+            if _shard_encoding_version(data) != ENCODING_VERSION:
+                return True
+            shard_vt = _shard_value_target(data)
+            if (
+                expected_value_target is not None
+                and shard_vt is not None
+                and shard_vt != expected_value_target
+            ):
+                return True
+            if "wdl" in data and _shard_wdl_schema(data) != _WDL_SCHEMA:
+                return True
+            return False
+    except (ValueError, OSError, EOFError, zipfile.BadZipFile, KeyError):
+        return False
+
+
 def _load_sample_shard_with_retry(
     path: str,
     *,
@@ -1963,6 +1990,10 @@ def _warm_replay_buffer(
             opened += 1
             if not shard_samples:
                 skipped_empty += 1
+                if _is_incompatible_shard(
+                    path, expected_value_target=expected_value_target
+                ):
+                    continue
                 consecutive_empty += 1
                 # After a partial FUSE death, listdir still returns names that
                 # ENOENT — stop instead of spamming hundreds of warnings.
@@ -2742,6 +2773,7 @@ def main() -> None:
 
             dt = time.time() - t0
             pl = _mean_metric("policy_loss")
+            policy_kl = _mean_metric("policy_kl")
             vl = _mean_metric("value_loss")
             policy_entropy = _mean_metric("policy_entropy")
             value_sign_acc = _mean_metric("value_sign_acc")
@@ -2807,7 +2839,7 @@ def main() -> None:
                 )
             print(f"iter {it:3d} | sims {sims:3d} | games {cfg.train.games_per_iteration} "
                   f"| samples {new_samples:4d} | buffer {len(buffer):6d} "
-                  f"| policy_loss {pl:.3f} | value_loss {vl:.3f} "
+                  f"| policy_loss {pl:.3f} | kl {policy_kl:.3f} | value_loss {vl:.3f} "
                   f"| ent {policy_entropy:.3f} | sign_acc {value_sign_acc:.3f} "
                   f"| lr {current_lr:.3e} "
                   f"| decisive {decisive_rate:.3f} "
