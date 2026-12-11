@@ -8,8 +8,13 @@ import torch
 
 from engine.config import NetConfig
 from engine.encoding import POLICY_SIZE
-from engine.inference import CentralInferenceBroker, InferenceSettings
-from engine.network import ChessNet, CudaBatchExecutor, NetEvaluator
+from engine.inference import (
+    CentralInferenceBroker,
+    InferenceRequest,
+    InferenceSettings,
+    SharedInferenceArena,
+)
+from engine.network import ChessNet, CudaBatchExecutor, FusedChessNet, NetEvaluator
 
 
 def _net() -> ChessNet:
@@ -129,3 +134,101 @@ def test_capture_failure_falls_back_to_eager(monkeypatch: pytest.MonkeyPatch) ->
     assert logits2.shape == (3, POLICY_SIZE)
     assert values2.shape == (3,)
     assert executor.graph_fallback_count == 1
+
+
+@pytest.mark.parametrize(
+    "net_cfg",
+    [
+        NetConfig(blocks=2, filters=16, value_bins=11, se_channels=0, policy_head="fc", value_head="fc"),
+        NetConfig(blocks=2, filters=16, value_bins=51, se_channels=4, policy_head="conv", value_head="gap"),
+        NetConfig(blocks=2, filters=16, value_bins=51, se_channels=4, policy_head="conv", value_head="gap", wdl_head=True),
+    ],
+)
+def test_fused_chessnet_matches_chessnet_and_syncs_after_updates(net_cfg: NetConfig) -> None:
+    """BN-folded FusedChessNet must match eval ChessNet exactly and track weight + BN updates."""
+    torch.manual_seed(101)
+    src = ChessNet(net_cfg).train()
+    # Populate non-trivial BatchNorm running_mean / running_var.
+    for _ in range(3):
+        src(torch.randn(6, 20, 8, 8) * 2.5 + 0.7)
+    src.eval()
+
+    fused = FusedChessNet.from_chessnet(src, device="cpu", dtype=torch.float32, channels_last=True)
+    x = torch.randn(5, 20, 8, 8)
+    with torch.no_grad():
+        ref_p, ref_v_logits = src(x)
+        ref_v = src.value_from_logits(ref_v_logits)
+        got_p, got_v_logits = fused(x.to(memory_format=torch.channels_last))
+        got_v = fused.value_from_logits(got_v_logits)
+    torch.testing.assert_close(got_p, ref_p, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(got_v, ref_v, atol=1e-5, rtol=1e-5)
+
+    # Mutate weights AND BN running stats, then sync_from in-place.
+    src.train()
+    with torch.no_grad():
+        for p in src.parameters():
+            p.add_(0.05)
+    src(torch.randn(6, 20, 8, 8) * 0.5 - 1.2)
+    src.eval()
+    fused.sync_from(src)
+    with torch.no_grad():
+        ref_p2, ref_v_logits2 = src(x)
+        ref_v2 = src.value_from_logits(ref_v_logits2)
+        got_p2, got_v_logits2 = fused(x.to(memory_format=torch.channels_last))
+        got_v2 = fused.value_from_logits(got_v_logits2)
+    torch.testing.assert_close(got_p2, ref_p2, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(got_v2, ref_v2, atol=1e-4, rtol=1e-4)
+    assert not torch.allclose(got_p2, got_p, atol=1e-3)
+
+
+def test_broker_fill_skips_dead_wait_when_all_workers_pending_and_single_req_path() -> None:
+    """Broker must not sleep max_wait_us once every synchronous worker has queued a request."""
+    import queue
+    import time
+
+    arena = SharedInferenceArena.create([8, 8])
+    try:
+        req_q: queue.Queue = queue.Queue()
+        resp_qs = (queue.Queue(), queue.Queue())
+        ev = NetEvaluator(_net(), "cpu")
+        settings = InferenceSettings(
+            max_batch_size=16, max_wait_us=250_000, queue_depth=1
+        )
+        broker = CentralInferenceBroker(ev, arena, req_q, resp_qs, settings)
+
+        # Both workers submit partial batches (total 6 < max_batch_size 16):
+        # _fill must break immediately without waiting 250ms.
+        for wid in (0, 1):
+            slot = arena.worker(wid)
+            slot["planes"][:3] = _planes(3)
+            req_q.put(InferenceRequest(run_id=1, worker_id=wid, request_id=wid, count=3, legal=False))
+        t0 = time.perf_counter()
+        served = broker.service_once(timeout_s=0.01)
+        dt = time.perf_counter() - t0
+        assert served == 2
+        assert dt < 0.10, f"broker slept despite all workers pending ({dt:.3f}s)"
+        for wid in (0, 1):
+            resp = resp_qs[wid].get_nowait()
+            assert resp.error is None and resp.count == 3
+
+        # Single-request legal zero-copy fast path.
+        slot0 = arena.worker(0)
+        slot0["planes"][:2] = _planes(2)
+        slot0["legal_indices"][:4] = np.array([1, 5, 10, 42], dtype=np.int32)
+        slot0["legal_offsets"][:3] = np.array([0, 2, 4], dtype=np.int32)
+        req_q.put(InferenceRequest(run_id=1, worker_id=0, request_id=9, count=2, legal=True, legal_count=4))
+        settings_fast = InferenceSettings(max_batch_size=16, max_wait_us=0, queue_depth=1)
+        broker2 = CentralInferenceBroker(ev, arena, req_q, resp_qs, settings_fast)
+        assert broker2.service_once(timeout_s=0.01) == 1
+        resp0 = resp_qs[0].get_nowait()
+        assert resp0.error is None and resp0.legal and resp0.count == 2
+        ref_lg, ref_v = ev.evaluate_legal(
+            slot0["planes"][:2],
+            slot0["legal_indices"][:4],
+            slot0["legal_offsets"][:3],
+        )
+        np.testing.assert_allclose(slot0["legal_logits"][:4], ref_lg, atol=1e-5)
+        np.testing.assert_allclose(slot0["values"][:2], ref_v, atol=1e-5)
+    finally:
+        arena.close()
+        arena.unlink()

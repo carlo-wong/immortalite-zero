@@ -45,7 +45,7 @@ TRAIN = {
     "sims": 320,  # full-search self-play; gate stays 100
     "fast_sims": 48,
     "full_search_prob": 0.35,
-    "reuse_tree": True,  # MCTS subtree reuse across consecutive self-play plies
+    "reuse_tree": False,  # off: reused N/Q corrupts Dirichlet + Gumbel sigma and PCR fast plies
     "fpu_reduction": 0.25,  # relative FPU: clamp(parent_eval - 0.25, -1, 1)
     "c_puct": 1.25,  # post-500 search retune; gates keep Config default 1.5
     "dirichlet_alpha": 0.30,
@@ -74,11 +74,11 @@ TRAIN = {
     "save_every": 10,
     "resume": True,
     "resign": False,
-    "lr": 4e-5,
-    "lr_min": 1.5e-5,
+    "lr": 6e-5,
+    "lr_min": 2e-5,
     "lr_total_iters": 600,
     "lr_warmup_iters": 10,
-    "grad_clip": 10.0,
+    "grad_clip": 25.0,
     "move_temperature": 4.0,
     "move_temperature_plies": 10,
     "random_opening_plies": 1,

@@ -157,6 +157,159 @@ class ChessNet(nn.Module):
         return torch.sum(probs * self.value_support, dim=-1)
 
 
+def _unwrap_chessnet(net: nn.Module) -> nn.Module:
+    return getattr(net, "_orig_mod", net)
+
+
+def _fold_conv_bn_into(conv: nn.Conv2d, bn: nn.BatchNorm2d, dst: nn.Conv2d) -> None:
+    """Fold eval-mode Conv2d + BatchNorm2d into biased Conv2d `dst` in-place (FP32 math)."""
+    with torch.no_grad():
+        w = conv.weight.detach().float()
+        assert bn.running_mean is not None and bn.running_var is not None
+        mean = bn.running_mean.detach().float()
+        var = bn.running_var.detach().float()
+        gamma = bn.weight.detach().float() if bn.weight is not None else torch.ones_like(mean)
+        beta = bn.bias.detach().float() if bn.bias is not None else torch.zeros_like(mean)
+        scale = gamma * torch.rsqrt(var + bn.eps)
+        fused_w = w * scale.reshape(-1, 1, 1, 1)
+        conv_b = conv.bias.detach().float() if conv.bias is not None else torch.zeros_like(mean)
+        fused_b = (conv_b - mean) * scale + beta
+        dst.weight.copy_(fused_w.to(dtype=dst.weight.dtype, device=dst.weight.device))
+        assert dst.bias is not None
+        dst.bias.copy_(fused_b.to(dtype=dst.bias.dtype, device=dst.bias.device))
+
+
+def _copy_module_params(src: nn.Module, dst: nn.Module) -> None:
+    with torch.no_grad():
+        for p_src, p_dst in zip(src.parameters(), dst.parameters()):
+            p_dst.copy_(p_src.detach().to(dtype=p_dst.dtype, device=p_dst.device))
+
+
+class FusedResidualBlock(nn.Module):
+    """Eval-only ResidualBlock with BatchNorm folded into Conv2d biases."""
+
+    def __init__(self, filters: int, se_channels: int = 0):
+        super().__init__()
+        self.conv1 = nn.Conv2d(filters, filters, 3, padding=1, bias=True)
+        self.conv2 = nn.Conv2d(filters, filters, 3, padding=1, bias=True)
+        self.se = SEBlock(filters, se_channels) if se_channels > 0 else None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        residual = x
+        x = F.relu(self.conv1(x), inplace=True)
+        x = self.conv2(x)
+        if self.se is not None:
+            s = x.mean(dim=(2, 3), dtype=torch.float32).to(x.dtype)
+            s = self.se.fc2(F.relu(self.se.fc1(s), inplace=True))
+            scale, bias = s.chunk(2, dim=1)
+            gate = torch.sigmoid(scale.float()).to(x.dtype)
+            x = x * gate.unsqueeze(-1).unsqueeze(-1) + bias.unsqueeze(-1).unsqueeze(-1)
+        return F.relu(x + residual, inplace=True)
+
+
+class FusedChessNet(nn.Module):
+    """Eval-only BN-folded mirror of ChessNet (policy + scalar value, pure FP16/NHWC safe).
+
+    Eliminates all 23 BatchNorm2d launches and avoids torch.compile + CUDAGraph
+    capture conflicts while leaving the training ChessNet, checkpoints, and AdamW
+    completely untouched.
+    """
+
+    def __init__(self, src: ChessNet):
+        super().__init__()
+        f = int(src.stem[0].out_channels)
+        self.value_bins = int(src.value_bins)
+        self.se_channels = int(src.se_channels)
+        self.policy_head = str(src.policy_head)
+        self.value_head = str(src.value_head)
+
+        self.stem_conv = nn.Conv2d(NUM_INPUT_PLANES, f, 3, padding=1, bias=True)
+        self.tower = nn.Sequential(
+            *[FusedResidualBlock(f, se_channels=self.se_channels) for _ in range(len(src.tower))]
+        )
+        if self.policy_head == "conv":
+            self.policy_conv1 = nn.Conv2d(f, f, 3, padding=1, bias=True)
+            self.policy_conv2 = nn.Conv2d(f, POLICY_SIZE // 64, 1, bias=True)
+            self.policy_fc = None
+        else:
+            self.policy_conv1 = nn.Conv2d(f, 32, 1, bias=True)
+            self.policy_conv2 = None
+            self.policy_fc = nn.Linear(32 * 8 * 8, POLICY_SIZE)
+
+        self.value_conv = nn.Conv2d(f, 8, 1, bias=True)
+        value_in = 8 * 8 * 8 + (f if self.value_head == "gap" else 0)
+        self.value_fc1 = nn.Linear(value_in, 128)
+        self.value_fc2 = nn.Linear(128, self.value_bins)
+        # Keep value_support strictly FP32 even when conv/linear params are FP16.
+        self.register_buffer("value_support", src.value_support.detach().float().clone())
+
+    @classmethod
+    def from_chessnet(
+        cls,
+        src: ChessNet,
+        device: torch.device | str,
+        dtype: torch.dtype = torch.float16,
+        channels_last: bool = True,
+    ) -> FusedChessNet:
+        fused = cls(src).to(device=device, dtype=dtype)
+        if channels_last:
+            fused = fused.to(memory_format=torch.channels_last)
+        # Restore value_support to FP32 so softmax expectation stays accurate.
+        fused.value_support = src.value_support.detach().to(device=device, dtype=torch.float32).clone()
+        fused.eval()
+        fused.sync_from(src)
+        return fused
+
+    def sync_from(self, src: ChessNet) -> None:
+        """Re-fold all Conv+BN pairs and copy linear/bias weights from `src` in-place."""
+        raw = _unwrap_chessnet(src)
+        assert isinstance(raw, ChessNet)
+        _fold_conv_bn_into(raw.stem[0], raw.stem[1], self.stem_conv)
+        for src_blk, dst_blk in zip(raw.tower, self.tower):
+            _fold_conv_bn_into(src_blk.conv1, src_blk.bn1, dst_blk.conv1)
+            _fold_conv_bn_into(src_blk.conv2, src_blk.bn2, dst_blk.conv2)
+            if src_blk.se is not None and dst_blk.se is not None:
+                _copy_module_params(src_blk.se, dst_blk.se)
+        _fold_conv_bn_into(raw.policy_conv[0], raw.policy_conv[1], self.policy_conv1)
+        if self.policy_head == "conv":
+            assert self.policy_conv2 is not None
+            _copy_module_params(raw.policy_conv[3], self.policy_conv2)
+        else:
+            assert self.policy_fc is not None and raw.policy_fc is not None
+            _copy_module_params(raw.policy_fc, self.policy_fc)
+        _fold_conv_bn_into(raw.value_conv[0], raw.value_conv[1], self.value_conv)
+        _copy_module_params(raw.value_fc1, self.value_fc1)
+        _copy_module_params(raw.value_fc2, self.value_fc2)
+        with torch.no_grad():
+            self.value_support.copy_(
+                raw.value_support.detach().to(device=self.value_support.device, dtype=torch.float32)
+            )
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        x = F.relu(self.stem_conv(x), inplace=True)
+        x = self.tower(x)
+        if self.policy_head == "conv":
+            assert self.policy_conv2 is not None
+            p = (
+                self.policy_conv2(F.relu(self.policy_conv1(x), inplace=True))
+                .permute(0, 2, 3, 1)
+                .reshape(x.shape[0], POLICY_SIZE)
+            )
+        else:
+            assert self.policy_fc is not None
+            p = self.policy_fc(F.relu(self.policy_conv1(x), inplace=True).flatten(1))
+        v = F.relu(self.value_conv(x), inplace=True).flatten(1)
+        if self.value_head == "gap":
+            v = torch.cat((v, x.mean(dim=(2, 3), dtype=torch.float32).to(v.dtype)), dim=1)
+        v = F.relu(self.value_fc1(v), inplace=True)
+        value_logits = self.value_fc2(v)
+        return p, value_logits
+
+    def value_from_logits(self, value_logits: torch.Tensor) -> torch.Tensor:
+        probs = F.softmax(value_logits.float(), dim=-1)
+        return torch.sum(probs * self.value_support, dim=-1)
+
+
 class CudaBatchExecutor:
     """Run fixed-size CUDA graph buckets without changing model semantics."""
 
@@ -178,6 +331,7 @@ class CudaBatchExecutor:
         ):
             raise ValueError("graph_buckets must be strictly increasing positive integers")
         self.net = net
+        self._raw_net = _unwrap_chessnet(net)
         self.device = torch.device(device)
         self.graph_mode = graph_mode
         self.graph_buckets = tuple(int(bucket) for bucket in graph_buckets)
@@ -189,10 +343,11 @@ class CudaBatchExecutor:
         self._fallback_count = 0
         self._lane = 0
         self._host_lanes: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-        # Track a small fixed sentinel subset of tensors (first/last param + buffer)
+        # Track a small fixed sentinel subset of tensors from the source net
+        # (first/last param + first/last buffer, covering BN running stats)
         # instead of scanning all 185+ parameters on every inference batch.
-        params = list(net.parameters())
-        buffers = list(net.buffers())
+        params = list(self._raw_net.parameters())
+        buffers = list(self._raw_net.buffers())
         sentinels: list[torch.Tensor] = []
         if params:
             sentinels.append(params[0])
@@ -203,26 +358,50 @@ class CudaBatchExecutor:
             if len(buffers) > 1:
                 sentinels.append(buffers[-1])
         self._sentinel_tensors = tuple(sentinels)
+        self._fused_net: FusedChessNet | None = None
+        self._fused_versions: tuple[int, ...] | None = None
         if self._cuda:
             self._compute_stream = torch.cuda.Stream(device=self.device)
             self._h2d_done = (torch.cuda.Event(), torch.cuda.Event())
             self._compute_done = (torch.cuda.Event(), torch.cuda.Event())
+            if isinstance(self._raw_net, ChessNet):
+                self._fused_net = FusedChessNet.from_chessnet(
+                    self._raw_net, device=self.device, dtype=torch.float16, channels_last=True
+                )
+                self._fused_versions = self._weight_versions()
 
     @property
     def graph_fallback_count(self) -> int:
         return self._fallback_count
+
+    @property
+    def bn_fused(self) -> bool:
+        return self._fused_net is not None
+
+    @property
+    def captured_buckets(self) -> tuple[int, ...]:
+        return tuple(sorted(self._graphs.keys()))
 
     def invalidate_graphs(self) -> None:
         """Discard captured graphs after model weights or architecture change."""
         self._graphs.clear()
         self._graph_weight_versions.clear()
         self._unavailable_buckets.clear()
+        self._fused_versions = None
 
     def _weight_versions(self) -> tuple[int, ...]:
         return (
             int(self.net.training),
             *(t._version for t in self._sentinel_tensors),
         )
+
+    def _sync_fused_if_needed(self, versions: tuple[int, ...] | None = None) -> tuple[int, ...]:
+        if versions is None:
+            versions = self._weight_versions()
+        if self._fused_net is not None and self._fused_versions != versions:
+            self._fused_net.sync_from(self._raw_net)
+            self._fused_versions = versions
+        return versions
 
     def _bucket_for(self, n: int) -> int | None:
         return next((bucket for bucket in self.graph_buckets if n <= bucket), None)
@@ -243,6 +422,17 @@ class CudaBatchExecutor:
             (bucket, NUM_INPUT_PLANES, 8, 8), dtype=torch.float32, device=self.device
         )
         # Warm up allocations outside capture so the graph only contains inference.
+        if self._fused_net is not None:
+            with torch.cuda.stream(self._compute_stream):
+                x = static_input.to(dtype=torch.float16, memory_format=torch.channels_last)
+                self._fused_net(x)
+            torch.cuda.current_stream(self.device).wait_stream(self._compute_stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=self._compute_stream):
+                x = static_input.to(dtype=torch.float16, memory_format=torch.channels_last)
+                logits, value_logits = self._fused_net(x)
+                values = self._fused_net.value_from_logits(value_logits)
+            return graph, static_input, logits, values
         with torch.cuda.stream(self._compute_stream):
             with torch.autocast(device_type="cuda", dtype=torch.float16):
                 x = static_input.to(memory_format=torch.channels_last)
@@ -258,6 +448,11 @@ class CudaBatchExecutor:
 
     def _eager(self, planes: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
         x = torch.from_numpy(planes).to(self.device)
+        if self._fused_net is not None:
+            self._sync_fused_if_needed()
+            x = x.to(dtype=torch.float16, memory_format=torch.channels_last)
+            logits, value_logits = self._fused_net(x)
+            return logits, self._fused_net.value_from_logits(value_logits)
         if self._cuda:
             x = x.to(memory_format=torch.channels_last)
             with torch.autocast(device_type="cuda", dtype=torch.float16):
@@ -290,12 +485,13 @@ class CudaBatchExecutor:
 
         try:
             captured = self._graphs.get(bucket)
-            versions = self._weight_versions()
+            versions = self._sync_fused_if_needed()
             if (
                 captured is not None
                 and self._graph_weight_versions.get(bucket) != versions
             ):
                 self.invalidate_graphs()
+                self._sync_fused_if_needed(versions)
                 captured = None
             if captured is None:
                 captured = self._capture_bucket(bucket)
@@ -340,6 +536,8 @@ class NetEvaluator:
         self._batch_cap = 0
         self._planes_buf: np.ndarray | None = None
         self._host_input: torch.Tensor | None = None
+        self._gather_host: torch.Tensor | None = None
+        self._gather_dev: torch.Tensor | None = None
         self._profile_cuda_events: tuple[torch.cuda.Event, ...] | None = None
         self._cuda_executor: CudaBatchExecutor | None = None
 
@@ -347,6 +545,18 @@ class NetEvaluator:
         """Discard any captured CUDA graphs (e.g. right after training updates)."""
         if self._cuda_executor is not None:
             self._cuda_executor.invalidate_graphs()
+
+    def inference_backend_summary(self) -> str:
+        """One-line summary of CUDA graph / BN-fusion state for runtime telemetry."""
+        ex = self._cuda_executor
+        if ex is None:
+            return f"device={self.device} graph_mode={self.graph_mode} executor=eager"
+        buckets = ",".join(str(b) for b in ex.captured_buckets) or "none"
+        return (
+            f"device={self.device} graph_mode={self.graph_mode} "
+            f"bn_fused={int(ex.bn_fused)} buckets=[{buckets}] "
+            f"fallbacks={ex.graph_fallback_count}"
+        )
 
     def configure_cuda_graphs(
         self, graph_mode: str, graph_buckets: tuple[int, ...]
@@ -569,13 +779,25 @@ class NetEvaluator:
         row_ids = np.repeat(np.arange(n, dtype=np.int64), counts)
         linear_indices = row_ids * POLICY_SIZE + indices.astype(np.int64, copy=False)
         device = logits.device
-        gather_t = torch.from_numpy(np.ascontiguousarray(linear_indices)).to(device)
+        n_legal = len(indices)
+        if logits.is_cuda and n_legal > 0:
+            if self._gather_host is None or self._gather_host.numel() < n_legal:
+                cap = max(n_legal, 4096 if self._gather_host is None else self._gather_host.numel() * 2)
+                self._gather_host = torch.empty(cap, dtype=torch.int64, pin_memory=True)
+                self._gather_dev = torch.empty(cap, dtype=torch.int64, device=device)
+            host_view = self._gather_host[:n_legal]
+            host_view.copy_(torch.from_numpy(np.ascontiguousarray(linear_indices)))
+            assert self._gather_dev is not None
+            gather_t = self._gather_dev[:n_legal]
+            gather_t.copy_(host_view, non_blocking=True)
+        else:
+            gather_t = torch.from_numpy(np.ascontiguousarray(linear_indices)).to(device)
         gathered_t = torch.take(logits, gather_t).float()
         if self._use_cuda_autocast:
             # Single D2H transfer + sync for both legal logits and values.
             packed = torch.cat((gathered_t, value.reshape(-1).float())).cpu().numpy()
-            gathered = packed[:len(indices)]
-            values = packed[len(indices):]
+            gathered = packed[:n_legal]
+            values = packed[n_legal:]
         else:
             gathered = gathered_t.cpu().numpy()
             values = value.float().cpu().numpy()

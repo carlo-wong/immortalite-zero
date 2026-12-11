@@ -324,6 +324,14 @@ class CentralInferenceBroker:
             return sum(req.count for pending in self._pending.values() for req in pending)
 
         while pending_count() < self.settings.max_batch_size:
+            # With synchronous workers (queue_depth <= 1), once every worker already has
+            # an in-flight request no other worker can submit — don't sleep max_wait_us.
+            if (
+                self.settings.queue_depth <= 1
+                and self._pending
+                and all(self._pending.values())
+            ):
+                break
             remaining = batch_deadline - time.monotonic()
             try:
                 if coalesce:
@@ -365,10 +373,30 @@ class CentralInferenceBroker:
         return selected
 
     def _execute(self, requests: list[InferenceRequest]) -> None:
+        legal = all(req.legal for req in requests)
+        if len(requests) == 1:
+            req = requests[0]
+            slot = self.arena.worker(req.worker_id)
+            planes = slot["planes"][:req.count]
+            if legal:
+                indices = slot["legal_indices"][:req.legal_count]
+                offsets = slot["legal_offsets"][:req.count + 1]
+                logits, values = self.evaluator.evaluate_legal(planes, indices, offsets)
+            else:
+                logits, values = self.evaluator.evaluate_planes(planes)
+            slot["values"][:req.count] = values
+            if legal:
+                slot["legal_logits"][:req.legal_count] = logits
+            else:
+                slot["policy"][:req.count] = logits
+            self.responses[req.worker_id].put(
+                InferenceResponse(req.run_id, req.request_id, req.count, legal=legal)
+            )
+            return
+
         planes = np.concatenate(
             [self.arena.worker(req.worker_id)["planes"][:req.count] for req in requests], axis=0
         )
-        legal = all(req.legal for req in requests)
         if legal:
             index_parts = [
                 self.arena.worker(req.worker_id)["legal_indices"][:req.legal_count] for req in requests

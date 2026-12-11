@@ -2664,6 +2664,8 @@ def main() -> None:
                 )
             game_bar.close()
             selfplay_dt = time.time() - t0
+            if local_it == 0 and args.device.startswith("cuda"):
+                print(f"inference: {evaluator.inference_backend_summary()}", flush=True)
             gpu_util_pct = _read_gpu_util_pct() if args.device.startswith("cuda") else float("nan")
             buffer_min_iter, buffer_max_iter = _buffer_iter_range(buffer)
 
