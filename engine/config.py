@@ -29,8 +29,8 @@ class MCTSConfig:
     c_puct: float = 1.5
     dirichlet_alpha: float = 0.3    # root exploration noise (self-play only)
     dirichlet_epsilon: float = 0.25
-    # Gumbel completed-Q policy-target scaling (mctx v_mix completion + min-max rescale).
-    # sigma = gumbel_c_scale * (gumbel_c_visit + max_N). Keep at mctx 0.1.
+    # Gumbel completed-Q policy-target scaling (proven 496ba45 min-max over q_values).
+    # Keep at 0.1 — v_mix completion and higher c_scale both caused policy entropy collapse.
     gumbel_c_visit: float = 50.0
     gumbel_c_scale: float = 0.1
     # Search contempt during self-play/analysis: draw terminals penalized in search.

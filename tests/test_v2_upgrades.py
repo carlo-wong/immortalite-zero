@@ -630,72 +630,42 @@ def test_engine_train_reuse_tree_cli_flag(tmp_path: Path) -> None:
     assert (ckpt_dir / "latest.pt").is_file()
 
 
-def test_improved_policy_vmix_prevents_unvisited_boost_on_optimistic_root() -> None:
-    """When root_value is overoptimistic, unvisited moves must use v_mix (never beat best visited)."""
+def test_improved_policy_proven_minmax_formula_and_flat_fallback() -> None:
+    """Proven 496ba45 min-max improved_policy keeps wide exploration and handles flat Q."""
     from engine._python_mcts import SearchResult, _Node
 
     cfg = MCTSConfig(gumbel_c_visit=50.0, gumbel_c_scale=0.1)
     board = chess.Board()
     moves = list(board.legal_moves)[:4]
-    # Best visited move Q=+0.10 (N=100), second visited Q=-0.60 (N=10), two unvisited
-    # moves with raw q_values=root_value=+0.35 (overoptimistic root eval).
+    priors = np.array([0.40, 0.30, 0.15, 0.15], dtype=np.float64)
+    visits = np.array([100.0, 10.0, 0.0, 0.0], dtype=np.float64)
+
+    # Normal case: best visited Q > root_value > blunder Q; best visited dominates
+    # while unvisited moves keep non-zero legal-move mass (implicit entropy floor).
     res = SearchResult(
         moves=moves,
         indices=[0, 1, 2, 3],
-        visits=np.array([100.0, 10.0, 0.0, 0.0], dtype=np.float64),
-        q_values=np.array([0.10, -0.60, 0.35, 0.35], dtype=np.float64),
-        priors=np.array([0.40, 0.30, 0.15, 0.15], dtype=np.float64),
-        clean_priors=np.array([0.40, 0.30, 0.15, 0.15], dtype=np.float64),
-        root_value=0.35,
-        _root=_Node(0.0),
-        _board=board,
-        _cfg=cfg,
-    )
-    pi = res.improved_policy()
-    assert np.isclose(pi.sum(), 1.0)
-    # Best visited move must dominate; unvisited moves must stay far below it.
-    assert pi[0] > 0.85
-    assert pi[2] < 0.08 and pi[3] < 0.08
-    # Visited blunder must be heavily suppressed.
-    assert pi[1] < 1e-3
-
-
-def test_improved_policy_vmix_minmax_matches_mctx_rescale() -> None:
-    """mctx v_mix + min-max rescaling preserves quiet policy improvement while suppressing blunders."""
-    from engine._python_mcts import SearchResult, _Node
-
-    cfg = MCTSConfig(gumbel_c_visit=50.0, gumbel_c_scale=0.1)
-    board = chess.Board()
-    moves = list(board.legal_moves)[:3]
-    priors = np.array([0.45, 0.45, 0.10], dtype=np.float64)
-    visits = np.array([60.0, 40.0, 0.0], dtype=np.float64)
-
-    # Unvisited move 2 gets v_mix (between 0.02 and 0.00), so min-max span is
-    # strictly over visited moves (0.02 - 0.00), giving strong policy signal
-    # without unvisited boost even when root_value=+0.50 is overoptimistic.
-    res = SearchResult(
-        moves=moves,
-        indices=[0, 1, 2],
         visits=visits,
-        q_values=np.array([0.02, 0.00, 0.50], dtype=np.float64),
+        q_values=np.array([0.20, -0.60, 0.05, 0.05], dtype=np.float64),
         priors=priors,
         clean_priors=priors,
-        root_value=0.50,
+        root_value=0.05,
         _root=_Node(0.0),
         _board=board,
         _cfg=cfg,
     )
     pi = res.improved_policy()
-    # Best visited move must beat second visited and unvisited moves decisively.
     assert np.isclose(pi.sum(), 1.0)
-    assert pi[0] > 0.90
-    assert pi[2] < 0.05
-    # Equal visited Qs with no unvisited boost must collapse smoothly to clean priors.
+    assert pi[0] > 0.85
+    assert pi[1] < 1e-4
+    assert pi[2] > 0.01 and pi[3] > 0.01
+
+    # Equal Qs collapse smoothly to clean priors.
     flat = SearchResult(
         moves=moves,
-        indices=[0, 1, 2],
-        visits=np.array([50.0, 50.0, 0.0], dtype=np.float64),
-        q_values=np.array([0.10, 0.10, 0.10], dtype=np.float64),
+        indices=[0, 1, 2, 3],
+        visits=visits,
+        q_values=np.array([0.10, 0.10, 0.10, 0.10], dtype=np.float64),
         priors=priors,
         clean_priors=priors,
         root_value=0.10,

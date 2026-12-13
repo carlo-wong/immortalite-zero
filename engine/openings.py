@@ -10,7 +10,7 @@ import chess
 import numpy as np
 
 DEFAULT_MASTERS_OPENINGS_PATH = (
-    Path(__file__).resolve().parent / "data" / "masters_prefix_free_top128.tsv"
+    Path(__file__).resolve().parent / "data" / "masters_prefix_free_top256.tsv"
 )
 
 _SAN_MOVE_RE = re.compile(r"[NBRQK]?[a-h]?[1-8]?x?[a-h][1-8](?:=[NBRQ])?|O-O-O|O-O")
@@ -66,7 +66,7 @@ def load_opening_book(path: str | Path | None = None) -> list[list[str]]:
 
 
 def load_default_gate_openings() -> list[list[str]]:
-    """128 masters lines for gate_games=256 (each line × both colors)."""
+    """256 prefix-free masters lines for gate_games=512 (each line × both colors)."""
     return load_opening_book(DEFAULT_MASTERS_OPENINGS_PATH)
 
 

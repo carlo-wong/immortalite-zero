@@ -40,11 +40,11 @@ TRAIN = {
     "se_channels": 32,
     "policy_head": "conv",
     "value_head": "gap",
-    # Uniform 200-sim self-play (PCR off): ~3x more unique positions/iter (~17.5k),
-    # ~8.5-iter fresh replay window, zero 48-sim blunder noise.
-    "sims": 200,  # uniform self-play; gate stays 100
-    "fast_sims": 0,
-    "full_search_prob": 1.0,
+    # KataGo Playout Cap Randomization (proven 496ba45 recipe): 35% full 320-sim plies
+    # (recorded + noise), 65% fast 48-sim plies (avg ~143.2 sims/ply; gates disable PCR).
+    "sims": 320,  # full-search PCR depth; gate stays 100
+    "fast_sims": 48,
+    "full_search_prob": 0.35,
     "reuse_tree": False,  # off: reused N/Q corrupts Dirichlet + Gumbel sigma and PCR fast plies
     "fpu_reduction": 0.25,  # relative FPU: clamp(parent_eval - 0.25, -1, 1)
     "c_puct": 1.25,  # post-500 search retune; gates keep Config default 1.5
@@ -52,23 +52,23 @@ TRAIN = {
     "dirichlet_epsilon": 0.25,
     "gate_sims": 100,  # manual gate (run_gate.py / run_train_and_gate.py) only
     "games": 160,
-    "train_steps": 600,  # ~4.4x reuse ratio on ~17.5k samples/iter (warm-loaded from q_z shards)
+    "train_steps": 350,  # proven 496ba45 step budget on PCR samples/iter
     "concurrency": 160,
     "selfplay_workers": 4,  # Lightning T4 vCPUs; CUDA central inference auto-enables
     "replay_buffer": 150_000,
     "replay_window": 150_000,
     "draw_penalty": 1 / 3,
-    # Grounded 50/50 blend of 200-sim MCTS Q and game/Syzygy outcome z.
+    # Grounded 50/50 blend of 320-sim MCTS Q and game/Syzygy outcome z.
     "value_target": "q_z",
     "value_q_ratio": 0.5,
     "value_coef": 1.0,  # proven iter-40/60 weight; keeps resumed AdamW calibrated
     "wdl_head": False,
     "wdl_coef": 0.0,
     "policy_surprise_data_weight": 0.0,
-    "gate_games": 256,
+    "gate_games": 512,  # 2x256 paired waves with Fishtest pentanomial SPRT early-stopping
     "gate_workers": 4,
     "gate_concurrency": 256,
-    # Masters book (128 lines × 2 colors); 0 temperature after forced start.
+    # Masters book (256 prefix-free lines × 2 colors); 0 temperature after forced start.
     "gate_exploration_moves": 0,
     "gate_openings": "masters",
     "save_every": 10,

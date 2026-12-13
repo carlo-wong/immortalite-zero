@@ -52,40 +52,15 @@ std::vector<double> softmax_d(const std::vector<double>& logits) {
 
 std::vector<double> MctsResult::improved_policy(const MctsConfig& cfg) const {
   if (visits.empty()) return {};
-  double max_n = 0.0;
-  double sum_n = 0.0;
-  double sum_visited_prior = 0.0;
-  double sum_visited_prior_q = 0.0;
-  for (size_t i = 0; i < visits.size(); ++i) {
-    const double n = visits[i];
-    if (n > max_n) max_n = n;
-    sum_n += n;
-    if (n > 0.0) {
-      const double p = std::max(clean_priors[i], 0.0);
-      sum_visited_prior += p;
-      sum_visited_prior_q += p * q_values[i];
-    }
-  }
-  double v_mix = static_cast<double>(root_value);
-  if (sum_n > 0.0 && sum_visited_prior > 0.0) {
-    const double q_vis = sum_visited_prior_q / sum_visited_prior;
-    v_mix = (static_cast<double>(root_value) + sum_n * q_vis) / (1.0 + sum_n);
-  }
-  const double sigma = (cfg.gumbel_c_visit + max_n) * cfg.gumbel_c_scale;
-  std::vector<double> completed_q(visits.size());
-  double qmin = std::numeric_limits<double>::infinity();
-  double qmax = -std::numeric_limits<double>::infinity();
-  for (size_t i = 0; i < visits.size(); ++i) {
-    const double q = visits[i] > 0.0 ? q_values[i] : v_mix;
-    completed_q[i] = q;
-    if (q < qmin) qmin = q;
-    if (q > qmax) qmax = q;
-  }
-  const double span = qmax - qmin;
+  double max_n = *std::max_element(visits.begin(), visits.end());
+  double sigma = (cfg.gumbel_c_visit + max_n) * cfg.gumbel_c_scale;
+  double qmin = *std::min_element(q_values.begin(), q_values.end());
+  double qmax = *std::max_element(q_values.begin(), q_values.end());
+  double span = qmax - qmin;
   std::vector<double> logits(visits.size());
   for (size_t i = 0; i < visits.size(); ++i) {
-    const double qn = span > 1e-8 ? (completed_q[i] - qmin) / span : 0.0;
-    const double cp = std::max(clean_priors[i], 1e-9);
+    double qn = span > 0 ? (q_values[i] - qmin) / span : 0.0;
+    double cp = std::max(clean_priors[i], 1e-9);
     logits[i] = std::log(cp) + sigma * qn;
   }
   return softmax_d(logits);

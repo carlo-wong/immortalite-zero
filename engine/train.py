@@ -43,6 +43,9 @@ from .sprt import (
     BETA,
     ELO0,
     ELO1,
+    match_sprt_elo,
+    match_sprt_llr,
+    pentanomial_counts,
     sprt_bounds,
     sprt_decision,
     sprt_elo,
@@ -1196,11 +1199,11 @@ def _log_gate_metrics(ckpt_dir: str, it: int, prev_it: int, metrics: dict, games
     losses = metrics["losses_as_white"] + metrics["losses_as_black"]
     draws = metrics["draws_as_white"] + metrics["draws_as_black"]
     games_played = int(metrics.get("games_played", wins + draws + losses))
-    elo, elo_lower, elo_upper, los = sprt_elo(wins, draws, losses)
-    verdict = _elo_ci_verdict(elo_lower, elo_upper)
 
     openings = list(metrics.get("openings") or [])
     openings.sort(key=lambda row: int(row.get("game_idx", 0)))
+    elo, elo_lower, elo_upper, los = match_sprt_elo(wins, draws, losses, openings=openings)
+    verdict = _elo_ci_verdict(elo_lower, elo_upper)
     gate_row = {
         "iter": it,
         "prev_iter": prev_it,
@@ -1258,11 +1261,13 @@ def _log_gate_metrics(ckpt_dir: str, it: int, prev_it: int, metrics: dict, games
     )
     if openings:
         pstats = _pairing_stats(openings)
+        penta = pentanomial_counts(openings)
         print(
             f"gate pairings: n={int(pstats['pairings'])} "
             f"WDL={int(pstats['pair_wins'])}/{int(pstats['pair_draws'])}/"
             f"{int(pstats['pair_losses'])} "
-            f"pair_winrate={float(pstats['pair_winrate']):.4f}",
+            f"pair_winrate={float(pstats['pair_winrate']):.4f} "
+            f"pentanomial[LL/LD/WL+DD/WD/WW]={penta[0]}/{penta[1]}/{penta[2]}/{penta[3]}/{penta[4]}",
             flush=True,
         )
 
@@ -1303,6 +1308,24 @@ def _snapshot_at_iter(ckpt_dir: str, iteration: int) -> str | None:
     return path if os.path.exists(path) else None
 
 
+def _slice_openings_for_wave(
+    openings: list[list[str]] | None,
+    game_offset: int,
+) -> list[list[str]] | None:
+    """Rotate opening book by ``game_offset // 2`` pairs for chunked native waves.
+
+    Requires an even ``game_offset`` so ``opening_for_game(rotated, local_idx)``
+    matches ``opening_for_game(openings, game_offset + local_idx)`` identically.
+    """
+    if not openings:
+        return None
+    n = len(openings)
+    start = (game_offset // 2) % n
+    if start == 0:
+        return openings
+    return openings[start:] + openings[:start]
+
+
 def play_match(net_a: ChessNet, net_b: ChessNet, cfg: Config,
                n_games: int, sims: int, device: str,
                exploration_moves: int = 10,
@@ -1337,6 +1360,7 @@ def play_match(net_a: ChessNet, net_b: ChessNet, cfg: Config,
             "elo1": sprt_elo1,
             "openings": [],
             "book_lines": len(openings) if openings else None,
+            "pentanomial": [0, 0, 0, 0, 0],
         }
 
     match_cfg = deepcopy(cfg)
@@ -1386,45 +1410,108 @@ def play_match(net_a: ChessNet, net_b: ChessNet, cfg: Config,
                 f"parallelizing via concurrency="
                 f"{match_cfg.train.selfplay_concurrency}"
             )
-        merged = play_match_batched_native_actors(
-            eval_a,
-            eval_b,
-            match_cfg,
-            sims,
-            n_games,
-            concurrency=max(1, min(n_games, match_cfg.train.selfplay_concurrency)),
-            exploration_moves=exploration_moves,
-            tablebase=tablebase,
-            openings=openings,
-            on_progress=_gate_progress_native,
+        max_conc = max(1, min(n_games, match_cfg.train.selfplay_concurrency))
+        # When SPRT is enabled and the match spans multiple concurrency waves
+        # (e.g. 512 games @ concurrency 256), run in even-sized paired waves so
+        # clear PASS/FAIL verdicts can early-stop on complete opening pairs.
+        if sprt and n_games > max_conc and max_conc >= 2:
+            wave_size = (max_conc // 2) * 2
+        else:
+            wave_size = n_games
+
+        sprt_lower, sprt_upper = (
+            sprt_bounds(sprt_alpha, sprt_beta) if sprt else (float("nan"), float("nan"))
         )
-        _tqdm_sync_progress(gate_bar, n_games)
+        wins_w = 0
+        wins_b = 0
+        losses_w = 0
+        losses_b = 0
+        draws_w = 0
+        draws_b = 0
+        score = 0.0
+        game_lengths: list[int] = []
+        termination_counts: Counter[str] = Counter()
+        opening_rows: list[dict] = []
+        current_llr = float("nan")
+        current_sprt_decision = "continue"
+        played_offset = 0
+
+        while played_offset < n_games:
+            chunk = min(wave_size, n_games - played_offset)
+            wave_offset = played_offset
+
+            def _wave_progress(completed: int, *, _off: int = wave_offset) -> None:
+                _gate_progress_native(_off + completed)
+
+            wave = play_match_batched_native_actors(
+                eval_a,
+                eval_b,
+                match_cfg,
+                sims,
+                chunk,
+                concurrency=max(1, min(chunk, match_cfg.train.selfplay_concurrency)),
+                exploration_moves=exploration_moves,
+                tablebase=tablebase,
+                openings=_slice_openings_for_wave(openings, wave_offset),
+                on_progress=_wave_progress,
+            )
+            wins_w += wave.wins_w
+            wins_b += wave.wins_b
+            losses_w += wave.losses_w
+            losses_b += wave.losses_b
+            draws_w += wave.draws_w
+            draws_b += wave.draws_b
+            score += wave.score
+            game_lengths.extend(wave.game_lengths or [])
+            termination_counts.update(wave.termination_counts or {})
+            for row in wave.openings or []:
+                row_copy = dict(row)
+                row_copy["game_idx"] = int(row_copy["game_idx"]) + wave_offset
+                opening_rows.append(row_copy)
+            played_offset += len(wave.game_lengths or [])
+            _gate_progress_native(played_offset)
+
+            if sprt:
+                total_wins = wins_w + wins_b
+                total_losses = losses_w + losses_b
+                total_draws = draws_w + draws_b
+                current_llr = match_sprt_llr(
+                    total_wins,
+                    total_draws,
+                    total_losses,
+                    openings=opening_rows,
+                    elo0=sprt_elo0,
+                    elo1=sprt_elo1,
+                )
+                current_sprt_decision = sprt_decision(current_llr, sprt_lower, sprt_upper)
+                if current_sprt_decision != "continue":
+                    break
+            if len(wave.game_lengths or []) == 0:
+                break
+
+        _tqdm_sync_progress(gate_bar, played_offset)
         gate_bar.close()
 
-        wins_w = merged.wins_w
-        wins_b = merged.wins_b
-        losses_w = merged.losses_w
-        losses_b = merged.losses_b
-        draws_w = merged.draws_w
-        draws_b = merged.draws_b
-        game_lengths = merged.game_lengths
-        termination_counts = merged.termination_counts
-        score = merged.score
         games_played = len(game_lengths)
         winrate = score / games_played if games_played > 0 else float("nan")
         total_wins = wins_w + wins_b
         total_losses = losses_w + losses_b
         total_draws = draws_w + draws_b
-        sprt_lower, sprt_upper = sprt_bounds(sprt_alpha, sprt_beta) if sprt else (float("nan"), float("nan"))
-        current_llr = (
-            sprt_llr(total_wins, total_draws, total_losses, elo0=sprt_elo0, elo1=sprt_elo1)
-            if sprt else float("nan")
-        )
-        current_sprt_decision = (
-            sprt_decision(current_llr, sprt_lower, sprt_upper) if sprt else "continue"
-        )
+        if sprt and math.isnan(current_llr):
+            current_llr = match_sprt_llr(
+                total_wins,
+                total_draws,
+                total_losses,
+                openings=opening_rows,
+                elo0=sprt_elo0,
+                elo1=sprt_elo1,
+            )
+            current_sprt_decision = sprt_decision(current_llr, sprt_lower, sprt_upper)
         terminations_str = ";".join(f"{k}:{v}" for k, v in sorted(termination_counts.items()))
-        elo, elo_lower, elo_upper, los = sprt_elo(total_wins, total_draws, total_losses)
+        elo, elo_lower, elo_upper, los = match_sprt_elo(
+            total_wins, total_draws, total_losses, openings=opening_rows
+        )
+        penta = pentanomial_counts(opening_rows)
         return {
             "winrate": winrate,
             "wins_as_white": wins_w,
@@ -1446,8 +1533,9 @@ def play_match(net_a: ChessNet, net_b: ChessNet, cfg: Config,
             "games_played": games_played,
             "elo0": sprt_elo0 if sprt else float("nan"),
             "elo1": sprt_elo1 if sprt else float("nan"),
-            "openings": list(merged.openings or []),
+            "openings": opening_rows,
             "book_lines": len(openings) if openings else None,
+            "pentanomial": list(penta),
         }
 
     if workers > 1:
@@ -1497,16 +1585,27 @@ def play_match(net_a: ChessNet, net_b: ChessNet, cfg: Config,
         total_wins = wins_w + wins_b
         total_losses = losses_w + losses_b
         total_draws = draws_w + draws_b
+        opening_rows_p = list(merged.openings or [])
         sprt_lower, sprt_upper = sprt_bounds(sprt_alpha, sprt_beta) if sprt else (float("nan"), float("nan"))
         current_llr = (
-            sprt_llr(total_wins, total_draws, total_losses, elo0=sprt_elo0, elo1=sprt_elo1)
+            match_sprt_llr(
+                total_wins,
+                total_draws,
+                total_losses,
+                openings=opening_rows_p,
+                elo0=sprt_elo0,
+                elo1=sprt_elo1,
+            )
             if sprt else float("nan")
         )
         current_sprt_decision = (
             sprt_decision(current_llr, sprt_lower, sprt_upper) if sprt else "continue"
         )
         terminations_str = ";".join(f"{k}:{v}" for k, v in sorted(termination_counts.items()))
-        elo, elo_lower, elo_upper, los = sprt_elo(total_wins, total_draws, total_losses)
+        elo, elo_lower, elo_upper, los = match_sprt_elo(
+            total_wins, total_draws, total_losses, openings=opening_rows_p
+        )
+        penta_p = pentanomial_counts(opening_rows_p)
         return {
             "winrate": winrate,
             "wins_as_white": wins_w,
@@ -1528,8 +1627,9 @@ def play_match(net_a: ChessNet, net_b: ChessNet, cfg: Config,
             "games_played": games_played,
             "elo0": sprt_elo0 if sprt else float("nan"),
             "elo1": sprt_elo1 if sprt else float("nan"),
-            "openings": list(merged.openings or []),
+            "openings": opening_rows_p,
             "book_lines": len(openings) if openings else None,
+            "pentanomial": list(penta_p),
         }
 
     eval_a = NetEvaluator(net_a, device=device)
@@ -1632,13 +1732,17 @@ def play_match(net_a: ChessNet, net_b: ChessNet, cfg: Config,
                 completed += 1
                 gate_bar.update(1)
                 gate_bar.set_postfix(score=f"{score / completed:.3f}")
-                if sprt:
+                if sprt and (openings is None or completed % 2 == 0):
                     total_wins = wins_w + wins_b
                     total_losses = losses_w + losses_b
                     total_draws = draws_w + draws_b
-                    current_llr = sprt_llr(
-                        total_wins, total_draws, total_losses,
-                        elo0=sprt_elo0, elo1=sprt_elo1,
+                    current_llr = match_sprt_llr(
+                        total_wins,
+                        total_draws,
+                        total_losses,
+                        openings=opening_rows,
+                        elo0=sprt_elo0,
+                        elo1=sprt_elo1,
                     )
                     current_sprt_decision = sprt_decision(current_llr, sprt_lower, sprt_upper)
                     if current_sprt_decision != "continue":
@@ -1649,10 +1753,23 @@ def play_match(net_a: ChessNet, net_b: ChessNet, cfg: Config,
     total_wins = wins_w + wins_b
     total_losses = losses_w + losses_b
     total_draws = draws_w + draws_b
+    if sprt:
+        current_llr = match_sprt_llr(
+            total_wins,
+            total_draws,
+            total_losses,
+            openings=opening_rows,
+            elo0=sprt_elo0,
+            elo1=sprt_elo1,
+        )
+        current_sprt_decision = sprt_decision(current_llr, sprt_lower, sprt_upper)
     terminations_str = ";".join(f"{k}:{v}" for k, v in sorted(termination_counts.items()))
     games_played = completed if completed > 0 else 0
     winrate = score / games_played if games_played > 0 else float("nan")
-    elo, elo_lower, elo_upper, los = sprt_elo(total_wins, total_draws, total_losses)
+    elo, elo_lower, elo_upper, los = match_sprt_elo(
+        total_wins, total_draws, total_losses, openings=opening_rows
+    )
+    penta = pentanomial_counts(opening_rows)
 
     return {
         "winrate": winrate,
@@ -1677,6 +1794,7 @@ def play_match(net_a: ChessNet, net_b: ChessNet, cfg: Config,
         "elo1": sprt_elo1 if sprt else float("nan"),
         "openings": opening_rows,
         "book_lines": len(openings) if openings else None,
+        "pentanomial": list(penta),
     }
 
 

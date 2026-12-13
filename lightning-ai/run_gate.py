@@ -25,7 +25,7 @@ CHECKPOINT_A: int | str = "latest"
 CHECKPOINT_B: int | str = 0
 GATE_MATCHES: list[tuple[int | str, int | str]] = []
 
-GATE_GAMES = 256
+GATE_GAMES = 512
 GATE_SIMS = 100
 GATE_WORKERS = 4
 GATE_CONCURRENCY = 256
@@ -171,6 +171,9 @@ def run_gate_match(
         print(f"  As Black: Wins: {metrics['wins_as_black']}, Losses: {metrics['losses_as_black']}, Draws: {metrics['draws_as_black']}")
         print(f"  Mean Game Length: {metrics['mean_game_len']:.1f} plies")
         print(f"  Terminations: {metrics['terminations']}")
+        penta = metrics.get("pentanomial")
+        if penta and sum(penta) > 0:
+            print(f"  Pentanomial [LL/LD/WL+DD/WD/WW]: {penta[0]}/{penta[1]}/{penta[2]}/{penta[3]}/{penta[4]}")
         print(f"  Elo CI: {metrics['elo']:.2f} [{metrics['elo_lower']:.2f}, {metrics['elo_upper']:.2f}] LOS={metrics['los']:.4f}")
         print(f"  SPRT: {sprt_verdict_label(metrics['sprt_decision'])} (llr={metrics['llr']:.2f}, games={metrics['games_played']})")
         print(f"  Logged to: {os.path.join(paths.ckpt_dir, 'metrics_gates.csv')}")
