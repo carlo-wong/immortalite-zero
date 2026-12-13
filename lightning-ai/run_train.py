@@ -40,8 +40,8 @@ TRAIN = {
     "se_channels": 32,
     "policy_head": "conv",
     "value_head": "gap",
-    # Uniform 200-sim self-play (PCR off): ~3x more unique positions/iter (~16k),
-    # ~9.4-iter fresh replay window, zero 48-sim blunder noise.
+    # Uniform 200-sim self-play (PCR off): ~3x more unique positions/iter (~17.5k),
+    # ~8.5-iter fresh replay window, zero 48-sim blunder noise.
     "sims": 200,  # uniform self-play; gate stays 100
     "fast_sims": 0,
     "full_search_prob": 1.0,
@@ -52,16 +52,16 @@ TRAIN = {
     "dirichlet_epsilon": 0.25,
     "gate_sims": 100,  # manual gate (run_gate.py / run_train_and_gate.py) only
     "games": 160,
-    "train_steps": 600,  # ~4.8x reuse ratio on ~16k samples/iter (buffer-scaled during refill)
+    "train_steps": 600,  # ~4.4x reuse ratio on ~17.5k samples/iter (warm-loaded from q_z shards)
     "concurrency": 160,
     "selfplay_workers": 4,  # Lightning T4 vCPUs; CUDA central inference auto-enables
     "replay_buffer": 150_000,
     "replay_window": 150_000,
     "draw_penalty": 1 / 3,
-    # Clean per-ply 200-sim MCTS root Q (no 48-sim outcome-z noise).
-    "value_target": "root_q",
+    # Grounded 50/50 blend of 200-sim MCTS Q and game/Syzygy outcome z.
+    "value_target": "q_z",
     "value_q_ratio": 0.5,
-    "value_coef": 0.5,  # balance 51-bin HL-Gauss trunk gradients 1:1 with policy
+    "value_coef": 1.0,  # proven iter-40/60 weight; keeps resumed AdamW calibrated
     "wdl_head": False,
     "wdl_coef": 0.0,
     "policy_surprise_data_weight": 0.0,
@@ -78,7 +78,7 @@ TRAIN = {
     "lr_min": 2e-5,
     "lr_total_iters": 600,
     "lr_warmup_iters": 10,
-    "grad_clip": 10.0,
+    "grad_clip": 25.0,
     "move_temperature": 4.0,
     "move_temperature_plies": 10,
     "random_opening_plies": 1,
@@ -236,8 +236,8 @@ def build_train_cmd(
     if train_cfg["resume"] and os.path.exists(resume_path):
         state = torch.load(resume_path, map_location="cpu")
         next_iter = int(state.get("iteration", -1)) + 1
-        # Allow buffer fill-up during early v2 warm-up (<=25) and v2.1 root_q cutover (61..70).
-        if next_iter <= 25 or (61 <= next_iter <= 70):
+        # Allow buffer fill-up during early v2 warm-up (<=25); strict 85% FUSE guard otherwise.
+        if next_iter <= 25:
             cmd.append("--allow-cold-buffer")
     return cmd
 

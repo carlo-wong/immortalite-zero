@@ -72,11 +72,21 @@ std::vector<double> MctsResult::improved_policy(const MctsConfig& cfg) const {
     v_mix = (static_cast<double>(root_value) + sum_n * q_vis) / (1.0 + sum_n);
   }
   const double sigma = (cfg.gumbel_c_visit + max_n) * cfg.gumbel_c_scale;
-  std::vector<double> logits(visits.size());
+  std::vector<double> completed_q(visits.size());
+  double qmin = std::numeric_limits<double>::infinity();
+  double qmax = -std::numeric_limits<double>::infinity();
   for (size_t i = 0; i < visits.size(); ++i) {
     const double q = visits[i] > 0.0 ? q_values[i] : v_mix;
+    completed_q[i] = q;
+    if (q < qmin) qmin = q;
+    if (q > qmax) qmax = q;
+  }
+  const double span = qmax - qmin;
+  std::vector<double> logits(visits.size());
+  for (size_t i = 0; i < visits.size(); ++i) {
+    const double qn = span > 1e-8 ? (completed_q[i] - qmin) / span : 0.0;
     const double cp = std::max(clean_priors[i], 1e-9);
-    logits[i] = std::log(cp) + sigma * (q - v_mix);
+    logits[i] = std::log(cp) + sigma * qn;
   }
   return softmax_d(logits);
 }

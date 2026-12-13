@@ -660,49 +660,104 @@ def test_improved_policy_vmix_prevents_unvisited_boost_on_optimistic_root() -> N
     assert pi[1] < 1e-3
 
 
-def test_improved_policy_raw_q_is_blunder_invariant_and_quiet_calibrated() -> None:
-    """Raw-Q completed-Q is invariant to blunder outliers and does not collapse quiet positions."""
+def test_improved_policy_vmix_minmax_matches_mctx_rescale() -> None:
+    """mctx v_mix + min-max rescaling preserves quiet policy improvement while suppressing blunders."""
     from engine._python_mcts import SearchResult, _Node
 
     cfg = MCTSConfig(gumbel_c_visit=50.0, gumbel_c_scale=0.1)
     board = chess.Board()
     moves = list(board.legal_moves)[:3]
     priors = np.array([0.45, 0.45, 0.10], dtype=np.float64)
-    visits = np.array([60.0, 40.0, 5.0], dtype=np.float64)
+    visits = np.array([60.0, 40.0, 0.0], dtype=np.float64)
 
-    # Quiet position: 0.02 Q gap between moves 0 and 1 must stay smooth (not one-hot).
-    quiet = SearchResult(
+    # Unvisited move 2 gets v_mix (between 0.02 and 0.00), so min-max span is
+    # strictly over visited moves (0.02 - 0.00), giving strong policy signal
+    # without unvisited boost even when root_value=+0.50 is overoptimistic.
+    res = SearchResult(
         moves=moves,
         indices=[0, 1, 2],
         visits=visits,
-        q_values=np.array([0.02, 0.00, 0.00], dtype=np.float64),
+        q_values=np.array([0.02, 0.00, 0.50], dtype=np.float64),
         priors=priors,
         clean_priors=priors,
-        root_value=0.01,
+        root_value=0.50,
         _root=_Node(0.0),
         _board=board,
         _cfg=cfg,
     )
-    pi_quiet = quiet.improved_policy()
-    # With sigma = 11.0 and dQ = 0.02, ratio pi[0]/pi[1] == exp(0.22) ~= 1.246.
-    assert np.isclose(pi_quiet[0] / pi_quiet[1], np.exp(11.0 * 0.02), rtol=1e-6)
-    assert pi_quiet[0] < 0.65
-
-    # Adding a catastrophic -1.0 blunder on move 2 must leave pi[0]/pi[1] bit-for-bit identical!
-    with_blunder = SearchResult(
+    pi = res.improved_policy()
+    # Best visited move must beat second visited and unvisited moves decisively.
+    assert np.isclose(pi.sum(), 1.0)
+    assert pi[0] > 0.90
+    assert pi[2] < 0.05
+    # Equal visited Qs with no unvisited boost must collapse smoothly to clean priors.
+    flat = SearchResult(
         moves=moves,
         indices=[0, 1, 2],
-        visits=visits,
-        q_values=np.array([0.02, 0.00, -1.00], dtype=np.float64),
+        visits=np.array([50.0, 50.0, 0.0], dtype=np.float64),
+        q_values=np.array([0.10, 0.10, 0.10], dtype=np.float64),
         priors=priors,
         clean_priors=priors,
-        root_value=0.01,
+        root_value=0.10,
         _root=_Node(0.0),
         _board=board,
         _cfg=cfg,
     )
-    pi_blunder = with_blunder.improved_policy()
-    assert np.isclose(pi_blunder[0] / pi_blunder[1], pi_quiet[0] / pi_quiet[1], rtol=1e-6)
-    assert pi_blunder[2] < 1e-4
+    np.testing.assert_allclose(flat.improved_policy(), priors, atol=1e-6)
+
+
+def test_gumbel_c_scale_default_locked_to_mctx_0_1() -> None:
+    """Lock Python + native default gumbel_c_scale to 0.1 to prevent entropy collapse."""
+    assert MCTSConfig().gumbel_c_scale == pytest.approx(0.1)
+
+    from engine import _native
+    from engine._python_mcts import SearchResult, _Node
+
+    board = chess.Board()
+    # Omit gumbel_c_scale so C++ uses the MctsConfig struct default directly.
+    sess = _native.MctsSession(
+        board.fen(),
+        24,
+        {"simulations": 24, "c_puct": 1.25, "fpu_reduction": 0.25},
+        False,
+        None,
+    )
+    step = 0
+    while not sess.done():
+        planes = sess.positions_needing_eval()
+        if planes.shape[0] == 0:
+            break
+        n = int(planes.shape[0])
+        logits = np.zeros((n, 4672), dtype=np.float32)
+        logits[:, :] = np.linspace(-0.4, 0.4, 4672, dtype=np.float32)
+        # Alternate slightly asymmetric leaf values so root Q-spread is non-zero.
+        values = np.full((n,), 0.25 if (step % 2 == 0) else -0.15, dtype=np.float32)
+        sess.apply_eval(logits, values)
+        step += 1
+
+    res = sess.result()
+    pi_native = np.asarray(res["improved_policy"], dtype=np.float64)
+
+    def _py_pi(c_scale: float) -> np.ndarray:
+        py_res = SearchResult(
+            moves=[chess.Move.from_uci(u) for u in res["moves"]],
+            indices=list(res["indices"]),
+            visits=np.asarray(res["visits"], dtype=np.float64),
+            q_values=np.asarray(res["q_values"], dtype=np.float64),
+            priors=np.asarray(res["priors"], dtype=np.float64),
+            clean_priors=np.asarray(res["clean_priors"], dtype=np.float64),
+            root_value=float(res["root_value"]),
+            _root=_Node(0.0),
+            _board=board,
+            _cfg=MCTSConfig(gumbel_c_visit=50.0, gumbel_c_scale=c_scale),
+        )
+        return py_res.improved_policy()
+
+    pi_010 = _py_pi(0.1)
+    pi_025 = _py_pi(0.25)
+    np.testing.assert_allclose(pi_native, pi_010, atol=1e-6, rtol=1e-6)
+    # Prove the test is genuinely sensitive to c_scale (would catch a 0.25 regression).
+    assert float(np.max(np.abs(pi_native - pi_025))) > 1e-3
+
 
 
