@@ -180,35 +180,48 @@ def test_cpp_pending_legal_linear_csr_matches_python_expansion() -> None:
 def test_pingpong_bit_exact_parity_with_single_slot(
     wdl_head: bool, num_games: int, concurrency: int
 ) -> None:
-    """2-batch ping-pong must produce the exact same games as 2 single-slot batches."""
+    """2-batch ping-pong must match a single GameActorBatch(num_games, base_seed) bit-for-bit.
+
+    This also directly verifies Slot 0 [s0, s0+n0) and Slot 1 [s0+n0, s0+N) use
+    disjoint actor RNG seeds identical to single-slot self-play.
+    """
     torch.manual_seed(314)
     cfg = _tiny_wdl_cfg(wdl_head=wdl_head, max_moves=6)
     ev = NetEvaluator(ChessNet(cfg.net).eval(), device="cpu")
 
-    n0 = num_games // 2
-    n1 = num_games - n0
-    c0 = max(1, concurrency // 2)
-    c1 = max(1, concurrency - c0)
-
-    ref_0 = play_games_batched_native_actors(
-        ev, cfg, simulations=6, num_games=n0, concurrency=c0,
+    ref = play_games_batched_native_actors(
+        ev, cfg, simulations=6, num_games=num_games, concurrency=concurrency,
         base_seed=1001, pingpong=False,
-    )
-    ref_1 = play_games_batched_native_actors(
-        ev, cfg, simulations=6, num_games=n1, concurrency=c1,
-        base_seed=1002, pingpong=False,
     )
 
     profile = ProfileCounters()
     got = play_games_batched_native_actors(
         ev, cfg, simulations=6, num_games=num_games, concurrency=concurrency,
-        slot_seeds=(1001, 1002), pingpong=True, profile=profile,
+        base_seed=1001, pingpong=True, profile=profile,
     )
 
-    _assert_games_identical(got, ref_0 + ref_1)
+    _assert_games_identical(got, ref)
     snap = profile.snapshot()
     assert snap["counts"]["selfplay.games"] == num_games
     assert snap["counts"]["selfplay.evaluated_positions"] > 0
+
+
+def test_pingpong_slots_produce_disjoint_games_no_seed_collision() -> None:
+    """Regression test for e285205: Slot 0 and Slot 1 must never clone games via seed overlap."""
+    torch.manual_seed(404)
+    cfg = _tiny_wdl_cfg(wdl_head=True, max_moves=8)
+    ev = NetEvaluator(ChessNet(cfg.net).eval(), device="cpu")
+
+    # With 16 games and add_noise=True + opening_root_policy_temp=2.5 + exploration_moves=6,
+    # the old (s0, s0 + 1) bug cloned 7/8 games (<= 9 unique move lists out of 16).
+    games = play_games_batched_native_actors(
+        ev, cfg, simulations=8, num_games=16, concurrency=16,
+        base_seed=5000, pingpong=True,
+    )
+    move_seqs = [tuple(g.moves) for g in games]
+    assert len(set(move_seqs)) == 16, (
+        f"detected duplicate games across ping-pong slots: {len(set(move_seqs))}/16 unique"
+    )
 
 
 def test_pingpong_truly_overlaps_two_lanes_and_cleans_up_on_error() -> None:
@@ -248,7 +261,7 @@ def test_pingpong_truly_overlaps_two_lanes_and_cleans_up_on_error() -> None:
     spy = _SpyAsyncEvaluator()
     games = play_games_batched_native_actors(
         spy, cfg, simulations=6, num_games=4, concurrency=4,
-        slot_seeds=(11, 12), pingpong=True,
+        base_seed=11, pingpong=True,
     )
     assert len(games) == 4
     assert spy.max_in_flight == 2, "expected 2 overlapping in-flight lanes"
@@ -260,7 +273,7 @@ def test_pingpong_truly_overlaps_two_lanes_and_cleans_up_on_error() -> None:
     with pytest.raises(RuntimeError, match="injected submit error"):
         play_games_batched_native_actors(
             failing_spy, cfg, simulations=6, num_games=4, concurrency=4,
-            slot_seeds=(11, 12), pingpong=True,
+            base_seed=11, pingpong=True,
         )
     assert failing_spy.in_flight == 0
 
@@ -277,7 +290,7 @@ def test_pingpong_preserves_random_opening_prefixes_and_env_killswitch(
 
     games = play_games_batched_native_actors(
         ev, cfg, simulations=4, num_games=5, concurrency=4,
-        slot_seeds=(31, 32), pingpong=True,
+        base_seed=31, pingpong=True,
     )
     assert len(games) == 5
     assert all(g.opening_prefix_plies == 1 for g in games)
@@ -361,7 +374,7 @@ def test_pingpong_handles_concurrency_greater_than_num_games() -> None:
     ev = NetEvaluator(ChessNet(cfg.net).eval(), device="cpu")
     games = play_games_batched_native_actors(
         ev, cfg, simulations=4, num_games=4, concurrency=160,
-        slot_seeds=(50, 51), pingpong=True,
+        base_seed=50, pingpong=True,
     )
     assert len(games) == 4
 
@@ -421,7 +434,7 @@ def test_cuda_async_two_lane_submit_finish_matches_sync(wdl_head: bool) -> None:
     # Full ping-pong self-play on CUDA with graph capture & zero fallbacks.
     games = play_games_batched_native_actors(
         ev, cfg, simulations=6, num_games=4, concurrency=4,
-        slot_seeds=(21, 22), pingpong=True,
+        base_seed=21, pingpong=True,
     )
     assert len(games) == 4
     assert ev._cuda_executor is not None

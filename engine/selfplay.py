@@ -998,7 +998,6 @@ def play_games_batched_native_actors(
     profile: ProfileCounters | None = None,
     base_seed: int | None = None,
     pingpong: bool | None = None,
-    slot_seeds: tuple[int, int] | None = None,
 ) -> list[GameResult]:
     """Drive persistent native game actors while retaining Python NN and Syzygy ownership."""
     if num_games <= 0:
@@ -1030,15 +1029,16 @@ def play_games_batched_native_actors(
         )
     )
     if use_pingpong:
-        if slot_seeds is not None:
-            seeds = (int(slot_seeds[0]), int(slot_seeds[1]))
-        else:
-            s0 = (
-                int(base_seed)
-                if base_seed is not None
-                else int(np.random.randint(0, 2**31 - 1))
-            )
-            seeds = (s0, (s0 + 1) & 0x7FFFFFFF)
+        n0 = num_games // 2
+        s0 = (
+            int(base_seed)
+            if base_seed is not None
+            else int(np.random.randint(0, 2**31 - 1))
+        )
+        # C++ GameActorBatch seeds actor `id` with `base_seed + id`; offset Slot 1 by
+        # `n0` so Slot 0 [s0, s0 + n0) and Slot 1 [s0 + n0, s0 + num_games) match a
+        # single GameActorBatch(num_games, base_seed=s0) with zero seed overlap.
+        seeds = (s0, (s0 + n0) & 0xFFFFFFFFFFFFFFFF)
         completed = _play_games_native_actors_pingpong(
             native,
             evaluator,
