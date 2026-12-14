@@ -34,6 +34,9 @@ struct GameActorConfig {
   float full_search_prob = 1.0f;
   // Reuse the chosen child's MCTS subtree across plies (self-play only).
   bool reuse_tree = false;
+  // Blunder-free opening exploration: sample moves strictly from visit counts
+  // (0-visit moves get exact 0.0 probability) instead of improved_policy.
+  bool sample_from_visits = false;
 };
 
 struct TablebaseRequest {
@@ -53,6 +56,9 @@ struct GameActorSample {
   Color player = WHITE;
   float root_q = 0.0f;
   float value = 0.0f;
+  // True zero-sum WDL probabilities [W, D, L] in sample.player POV.
+  std::array<float, 3> root_wdl = {0.5f, 0.0f, 0.5f};
+  std::array<float, 3> wdl = {0.5f, 0.0f, 0.5f};
   // KL(π_target ‖ π_prior) over legal moves at write time (0 if unavailable).
   float policy_surprise = 0.0f;
 };
@@ -82,8 +88,12 @@ class GameActorBatch {
   LegalCsr pending_legal_csr() const;
   void apply_eval(const std::vector<int>& actor_ids, const float* logits, const float* values,
                   int n);
+  void apply_eval_wdl(const std::vector<int>& actor_ids, const float* logits, const float* wdl,
+                      int n);
   void apply_eval_legal(const std::vector<int>& actor_ids, const float* legal_logits,
                         const int* offsets, const float* values, int n);
+  void apply_eval_legal_wdl(const std::vector<int>& actor_ids, const float* legal_logits,
+                            const int* offsets, const float* wdl, int n);
   std::vector<CompletedGame> take_completed();
 
  private:

@@ -34,36 +34,39 @@ from studio_sleep import SLEEP_STUDIO, maybe_stop_studio
 STOP_INTERVAL = 20  # stop after completing iters 160, 180, 200, …
 
 TRAIN = {
-    # v2 architecture: 10x128 SE-ResNet + spatial 8x8x73 conv policy + GAP value (~3.31M params).
+    # v2.4-wdl-football: 10x128 SE-ResNet + 8x8x73 conv policy + GAP + primary 3-class WDL head.
     "blocks": 10,
     "filters": 128,
     "se_channels": 32,
     "policy_head": "conv",
     "value_head": "gap",
-    # KataGo Playout Cap Randomization (proven 496ba45 recipe): 35% full 320-sim plies
-    # (recorded + noise), 65% fast 48-sim plies (avg ~143.2 sims/ply; gates disable PCR).
-    "sims": 320,  # full-search PCR depth; gate stays 100
-    "fast_sims": 48,
-    "full_search_prob": 0.35,
-    "reuse_tree": False,  # off: reused N/Q corrupts Dirichlet + Gumbel sigma and PCR fast plies
-    "fpu_reduction": 0.25,  # relative FPU: clamp(parent_eval - 0.25, -1, 1)
-    "c_puct": 1.25,  # post-500 search retune; gates keep Config default 1.5
+    # Uniform 200-sim MCTS (PCR off -> every recorded ply + game outcome z has full tactical depth).
+    "sims": 200,
+    "fast_sims": 0,
+    "full_search_prob": 1.0,
+    "reuse_tree": False,  # off: reused N/Q corrupts Dirichlet + Gumbel sigma
+    "fpu_reduction": 0.25,  # relative FPU: clamp(parent_utility - 0.25, -1, 1)
+    "c_puct": 1.25,  # matched in self-play and gates
+    "root_policy_temp": 1.25,  # gentle root prior softening during noisy self-play
     "dirichlet_alpha": 0.30,
     "dirichlet_epsilon": 0.25,
     "gate_sims": 100,  # manual gate (run_gate.py / run_train_and_gate.py) only
     "games": 160,
-    "train_steps": 350,  # proven 496ba45 step budget on PCR samples/iter
+    "train_steps": 500,  # ~5.3x sample reuse on ~18k uniform-200-sim samples/iter
     "concurrency": 160,
     "selfplay_workers": 4,  # Lightning T4 vCPUs; CUDA central inference auto-enables
     "replay_buffer": 150_000,
     "replay_window": 150_000,
+    # Exact Football 3-1-0 MaxN search contempt (W - L - D/3 for both sides in search only;
+    # training labels, gates, and analysis stay pure zero-sum WDL).
     "draw_penalty": 1 / 3,
-    # Grounded 50/50 blend of 320-sim MCTS Q and game/Syzygy outcome z.
-    "value_target": "q_z",
+    "football_contempt": True,
+    # Primary 3-class WDL head trained on 50/50 blend of searched root WDL and true outcome z_wdl.
+    "value_target": "wdl_q_z",
     "value_q_ratio": 0.5,
-    "value_coef": 1.0,  # proven iter-40/60 weight; keeps resumed AdamW calibrated
-    "wdl_head": False,
-    "wdl_coef": 0.0,
+    "value_coef": 1.5,  # calibrated trunk grad RMS (~1:1 policy vs 3-class WDL)
+    "wdl_head": True,
+    "wdl_coef": 0.0,  # 0.0: wdl_q_z trains WDL head as primary value_loss (no double-count)
     "policy_surprise_data_weight": 0.0,
     "gate_games": 512,  # 2x256 paired waves with Fishtest pentanomial SPRT early-stopping
     "gate_workers": 4,
@@ -78,11 +81,14 @@ TRAIN = {
     "lr_min": 2e-5,
     "lr_total_iters": 600,
     "lr_warmup_iters": 10,
-    "grad_clip": 25.0,
-    "move_temperature": 4.0,
-    "move_temperature_plies": 10,
+    "grad_clip": 10.0,
+    # Blunder-free opening diversity: sample strictly from root visit counts (0-visit = 0 prob).
+    "sample_from_visits": True,
+    "exploration_moves": 24,
+    "move_temperature": 1.0,
+    "move_temperature_plies": 16,
     "random_opening_plies": 1,
-    "random_opening_probability": 0.30,
+    "random_opening_probability": 0.15,
 }
 RESIGN_THRESHOLD = -0.90
 RESIGN_PLIES = 3
@@ -115,6 +121,7 @@ def maybe_distill_bootstrap(paths, train_cfg, *, device: str = "cuda") -> bool:
         "--se-channels", str(train_cfg["se_channels"]),
         "--policy-head", str(train_cfg["policy_head"]),
         "--value-head", str(train_cfg["value_head"]),
+        "--value-coef", str(train_cfg["value_coef"]),
         "--max-iter", str(DISTILL_MAX_ITER),
         "--max-shards", str(DISTILL_MAX_SHARDS),
         "--epochs", str(DISTILL_EPOCHS),
@@ -122,6 +129,8 @@ def maybe_distill_bootstrap(paths, train_cfg, *, device: str = "cuda") -> bool:
         "--stamp-value-target", str(train_cfg["value_target"]),
         "--device", device,
     ]
+    if train_cfg.get("wdl_head", False):
+        distill_cmd.append("--wdl-head")
     print(f"Bootstrapping v2 net from {len(shards)} legacy shards in {legacy_dir}...")
     print("distill cmd:", " ".join(distill_cmd))
     os.chdir(paths.repo_dir)
@@ -173,7 +182,7 @@ def build_train_cmd(
 
     wdl_args: list[str] = []
     if train_cfg["wdl_head"]:
-        wdl_args = ["--wdl-head", "--wdl-coef", str(TRAIN["wdl_coef"])]
+        wdl_args = ["--wdl-head", "--wdl-coef", str(train_cfg["wdl_coef"])]
     else:
         wdl_args = ["--wdl-coef", "0"]
 
@@ -206,9 +215,11 @@ def build_train_cmd(
         "--reuse-tree" if train_cfg.get("reuse_tree", False) else "--no-reuse-tree",
         "--fpu-reduction", str(train_cfg["fpu_reduction"]),
         "--c-puct", str(train_cfg["c_puct"]),
+        "--root-policy-temp", str(train_cfg["root_policy_temp"]),
         "--dirichlet-alpha", str(train_cfg["dirichlet_alpha"]),
         "--dirichlet-epsilon", str(train_cfg["dirichlet_epsilon"]),
         "--draw-penalty", str(train_cfg["draw_penalty"]),
+        "--football-contempt" if train_cfg.get("football_contempt", False) else "--no-football-contempt",
         "--value-target", str(train_cfg["value_target"]),
         "--value-q-ratio", str(train_cfg["value_q_ratio"]),
         "--value-coef", str(train_cfg["value_coef"]),
@@ -224,6 +235,8 @@ def build_train_cmd(
         "--lr-total-iters", str(train_cfg["lr_total_iters"]),
         "--lr-warmup-iters", str(train_cfg["lr_warmup_iters"]),
         "--grad-clip", str(train_cfg["grad_clip"]),
+        "--sample-from-visits" if train_cfg.get("sample_from_visits", False) else "--no-sample-from-visits",
+        "--exploration-moves", str(train_cfg["exploration_moves"]),
         "--move-temperature", str(train_cfg["move_temperature"]),
         "--move-temperature-plies", str(train_cfg["move_temperature_plies"]),
         "--random-opening-plies", str(train_cfg["random_opening_plies"]),

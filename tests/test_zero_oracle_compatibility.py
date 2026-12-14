@@ -17,7 +17,7 @@ import torch
 from engine import _native
 from engine._oracle_path import find_zero_root
 from engine.config import MCTSConfig, NetConfig
-from engine.mcts import MCTS
+from engine.mcts import MCTS, PythonMCTS
 from engine.network import ChessNet
 
 
@@ -197,8 +197,24 @@ print(json.dumps(out))
             )
         }
         assert actual.keys() == oracle.keys()
+        assert sum(v[0] for v in actual.values()) == 48
+        # Legal move ordering and clean network priors match the archived v1 oracle exactly.
+        # (Visit allocation intentionally supersedes v1's root.N=0 sim-#1 bug + unvisited-Q clamp,
+        # and is verified bit-for-bit against updated PythonMCTS below.)
         for uci in oracle:
-            np.testing.assert_allclose(actual[uci], oracle[uci], rtol=1e-5, atol=1e-6)
+            np.testing.assert_allclose(actual[uci][2], oracle[uci][2], rtol=1e-5, atol=1e-6)
+        py_res = PythonMCTS(_FixedEvaluator(seed, value), cfg).run(
+            chess.Board(fen), simulations=48, add_noise=False
+        )
+        py_actual = {
+            move.uci(): [int(n), float(q), float(p)]
+            for move, n, q, p in zip(
+                py_res.moves, py_res.visits, py_res.q_values, py_res.clean_priors
+            )
+        }
+        assert actual.keys() == py_actual.keys()
+        for uci in py_actual:
+            np.testing.assert_allclose(actual[uci], py_actual[uci], rtol=1e-5, atol=1e-6)
 
 
 def test_zero_loads_one_network_weights(tmp_path: Path) -> None:

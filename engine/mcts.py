@@ -130,6 +130,8 @@ class _NativeMCTSAdapter:
             "gumbel_c_visit": self.cfg.gumbel_c_visit,
             "gumbel_c_scale": self.cfg.gumbel_c_scale,
             "draw_contempt": self.cfg.draw_contempt,
+            "football_contempt": self.cfg.football_contempt,
+            "root_policy_temp": self.cfg.root_policy_temp,
             "claim_draw": self.cfg.claim_draw,
             "fpu_reduction": self.cfg.fpu_reduction,
         }
@@ -144,12 +146,22 @@ class _NativeMCTSAdapter:
         session = self._native.MctsSession(
             fen, sims, self._cfg_dict(), add_noise, moves if moves else None
         )
+        use_wdl = (
+            bool(getattr(self.evaluator, "has_wdl", False))
+            and callable(getattr(self.evaluator, "evaluate_planes_wdl", None))
+            and hasattr(session, "apply_eval_wdl")
+        )
         while not session.done():
             planes = session.positions_needing_eval()
             if planes.shape[0] == 0:
                 break
-            logits, values = self.evaluator.evaluate_planes(np.asarray(planes, dtype=np.float32))
-            session.apply_eval(logits, values)
+            planes_f32 = np.asarray(planes, dtype=np.float32)
+            if use_wdl:
+                logits, wdl = self.evaluator.evaluate_planes_wdl(planes_f32)
+                session.apply_eval_wdl(logits, wdl)
+            else:
+                logits, values = self.evaluator.evaluate_planes(planes_f32)
+                session.apply_eval(logits, values)
         return self._coerce_result(session.result(), board)
 
     def search_gen(self, board: chess.Board, simulations: int | None = None,
@@ -170,6 +182,21 @@ class _NativeMCTSAdapter:
         moves = list(_attr(raw, "moves"))
         if moves and isinstance(moves[0], str):
             moves = [chess.Move.from_uci(m) for m in moves]
+        root_wdl = (
+            np.asarray(raw["root_wdl"], dtype=np.float32)
+            if isinstance(raw, dict) and "root_wdl" in raw
+            else None
+        )
+        searched_root_wdl = (
+            np.asarray(raw["searched_root_wdl"], dtype=np.float32)
+            if isinstance(raw, dict) and "searched_root_wdl" in raw
+            else None
+        )
+        child_wdl = (
+            np.asarray(raw["child_wdl"], dtype=np.float64)
+            if isinstance(raw, dict) and "child_wdl" in raw
+            else None
+        )
         return SearchResult(
             moves=moves,
             indices=list(_attr(raw, "indices")),
@@ -181,6 +208,9 @@ class _NativeMCTSAdapter:
             _root=_root_from_native_tree(raw),
             _board=board,
             _cfg=self.cfg,
+            root_wdl=root_wdl,
+            searched_root_wdl=searched_root_wdl,
+            child_wdl=child_wdl,
         )
 
 

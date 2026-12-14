@@ -156,6 +156,18 @@ class ChessNet(nn.Module):
         probs = F.softmax(value_logits.float(), dim=-1)
         return torch.sum(probs * self.value_support, dim=-1)
 
+    @staticmethod
+    def wdl_from_logits(wdl_logits: torch.Tensor) -> torch.Tensor:
+        return F.softmax(wdl_logits.float(), dim=-1)
+
+    @staticmethod
+    def scalar_to_wdl(values: torch.Tensor) -> torch.Tensor:
+        v = values.float().clamp(-1.0, 1.0)
+        w = 0.5 * (1.0 + v)
+        d = torch.zeros_like(w)
+        l = 1.0 - w
+        return torch.stack((w, d, l), dim=-1)
+
 
 def _unwrap_chessnet(net: nn.Module) -> nn.Module:
     return getattr(net, "_orig_mod", net)
@@ -219,6 +231,7 @@ class FusedChessNet(nn.Module):
         super().__init__()
         f = int(src.stem[0].out_channels)
         self.value_bins = int(src.value_bins)
+        self.wdl_head = bool(src.wdl_head)
         self.se_channels = int(src.se_channels)
         self.policy_head = str(src.policy_head)
         self.value_head = str(src.value_head)
@@ -240,6 +253,7 @@ class FusedChessNet(nn.Module):
         value_in = 8 * 8 * 8 + (f if self.value_head == "gap" else 0)
         self.value_fc1 = nn.Linear(value_in, 128)
         self.value_fc2 = nn.Linear(128, self.value_bins)
+        self.wdl_fc = nn.Linear(128, 3) if self.wdl_head else None
         # Keep value_support strictly FP32 even when conv/linear params are FP16.
         self.register_buffer("value_support", src.value_support.detach().float().clone())
 
@@ -280,12 +294,16 @@ class FusedChessNet(nn.Module):
         _fold_conv_bn_into(raw.value_conv[0], raw.value_conv[1], self.value_conv)
         _copy_module_params(raw.value_fc1, self.value_fc1)
         _copy_module_params(raw.value_fc2, self.value_fc2)
+        if self.wdl_fc is not None and raw.wdl_head:
+            _copy_module_params(raw.wdl_fc, self.wdl_fc)
         with torch.no_grad():
             self.value_support.copy_(
                 raw.value_support.detach().to(device=self.value_support.device, dtype=torch.float32)
             )
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _forward_trunk_and_heads(
+        self, x: torch.Tensor, *, include_wdl: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         x = F.relu(self.stem_conv(x), inplace=True)
         x = self.tower(x)
         if self.policy_head == "conv":
@@ -303,11 +321,25 @@ class FusedChessNet(nn.Module):
             v = torch.cat((v, x.mean(dim=(2, 3), dtype=torch.float32).to(v.dtype)), dim=1)
         v = F.relu(self.value_fc1(v), inplace=True)
         value_logits = self.value_fc2(v)
+        wdl_logits = self.wdl_fc(v) if (include_wdl and self.wdl_fc is not None) else None
+        return p, value_logits, wdl_logits
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        p, value_logits, _ = self._forward_trunk_and_heads(x, include_wdl=False)
         return p, value_logits
+
+    def forward_with_wdl(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        return self._forward_trunk_and_heads(x, include_wdl=self.wdl_head)
 
     def value_from_logits(self, value_logits: torch.Tensor) -> torch.Tensor:
         probs = F.softmax(value_logits.float(), dim=-1)
         return torch.sum(probs * self.value_support, dim=-1)
+
+    @staticmethod
+    def wdl_from_logits(wdl_logits: torch.Tensor) -> torch.Tensor:
+        return F.softmax(wdl_logits.float(), dim=-1)
 
 
 class CudaBatchExecutor:
@@ -340,6 +372,9 @@ class CudaBatchExecutor:
         self._graphs: dict[int, tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self._graph_weight_versions: dict[int, tuple[int, ...]] = {}
         self._unavailable_buckets: set[int] = set()
+        self._wdl_graphs: dict[int, tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self._wdl_graph_weight_versions: dict[int, tuple[int, ...]] = {}
+        self._wdl_unavailable_buckets: set[int] = set()
         self._fallback_count = 0
         self._lane = 0
         self._host_lanes: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -380,13 +415,16 @@ class CudaBatchExecutor:
 
     @property
     def captured_buckets(self) -> tuple[int, ...]:
-        return tuple(sorted(self._graphs.keys()))
+        return tuple(sorted(set(self._graphs.keys()) | set(self._wdl_graphs.keys())))
 
     def invalidate_graphs(self) -> None:
         """Discard captured graphs after model weights or architecture change."""
         self._graphs.clear()
         self._graph_weight_versions.clear()
         self._unavailable_buckets.clear()
+        self._wdl_graphs.clear()
+        self._wdl_graph_weight_versions.clear()
+        self._wdl_unavailable_buckets.clear()
         self._fused_versions = None
 
     def _weight_versions(self) -> tuple[int, ...]:
@@ -513,6 +551,116 @@ class CudaBatchExecutor:
             self._fallback_count += 1
             return self._eager(planes)
 
+    def _capture_bucket_wdl(
+        self, bucket: int
+    ) -> tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, torch.Tensor]:
+        static_input = torch.zeros(
+            (bucket, NUM_INPUT_PLANES, 8, 8), dtype=torch.float32, device=self.device
+        )
+        use_wdl_head = bool(getattr(self._raw_net, "wdl_head", False))
+        if self._fused_net is not None:
+            with torch.cuda.stream(self._compute_stream):
+                x = static_input.to(dtype=torch.float16, memory_format=torch.channels_last)
+                self._fused_net.forward_with_wdl(x)
+            torch.cuda.current_stream(self.device).wait_stream(self._compute_stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=self._compute_stream):
+                x = static_input.to(dtype=torch.float16, memory_format=torch.channels_last)
+                logits, value_logits, wdl_logits = self._fused_net.forward_with_wdl(x)
+                if use_wdl_head and wdl_logits is not None:
+                    wdl = self._fused_net.wdl_from_logits(wdl_logits)
+                else:
+                    wdl = ChessNet.scalar_to_wdl(self._fused_net.value_from_logits(value_logits))
+            return graph, static_input, logits, wdl
+        with torch.cuda.stream(self._compute_stream):
+            with torch.autocast(device_type="cuda", dtype=torch.float16):
+                x = static_input.to(memory_format=torch.channels_last)
+                self.net(x, include_wdl=use_wdl_head)
+        torch.cuda.current_stream(self.device).wait_stream(self._compute_stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=self._compute_stream):
+            with torch.autocast(device_type="cuda", dtype=torch.float16):
+                x = static_input.to(memory_format=torch.channels_last)
+                out = self.net(x, include_wdl=use_wdl_head)
+            if use_wdl_head:
+                logits, _value_logits, wdl_logits = out
+                wdl = ChessNet.wdl_from_logits(wdl_logits)
+            else:
+                logits, value_logits = out
+                wdl = ChessNet.scalar_to_wdl(self.net.value_from_logits(value_logits))
+        return graph, static_input, logits, wdl
+
+    def _eager_wdl(self, planes: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
+        x = torch.from_numpy(planes).to(self.device)
+        use_wdl_head = bool(getattr(self._raw_net, "wdl_head", False))
+        if self._fused_net is not None:
+            self._sync_fused_if_needed()
+            x = x.to(dtype=torch.float16, memory_format=torch.channels_last)
+            logits, value_logits, wdl_logits = self._fused_net.forward_with_wdl(x)
+            if use_wdl_head and wdl_logits is not None:
+                return logits, self._fused_net.wdl_from_logits(wdl_logits)
+            return logits, ChessNet.scalar_to_wdl(self._fused_net.value_from_logits(value_logits))
+        if self._cuda:
+            x = x.to(memory_format=torch.channels_last)
+            with torch.autocast(device_type="cuda", dtype=torch.float16):
+                out = self.net(x, include_wdl=use_wdl_head)
+        else:
+            out = self.net(x, include_wdl=use_wdl_head)
+        if use_wdl_head:
+            logits, _value_logits, wdl_logits = out
+            return logits, ChessNet.wdl_from_logits(wdl_logits)
+        logits, value_logits = out
+        return logits, ChessNet.scalar_to_wdl(self.net.value_from_logits(value_logits))
+
+    @torch.inference_mode()
+    def forward_wdl(self, planes: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return dense policy logits and WDL probabilities (N, 3) for pre-encoded planes."""
+        n = int(planes.shape[0])
+        if not self._cuda or self.graph_mode == "off":
+            return self._eager_wdl(planes)
+        bucket = self._bucket_for(n)
+        if bucket is None or bucket in self._wdl_unavailable_buckets:
+            return self._eager_wdl(planes)
+
+        self._ensure_lanes(bucket)
+        lane = self._lane
+        self._lane = 1 - lane
+        host = self._host_lanes[bucket][lane]
+        h2d_done = self._h2d_done[lane]
+        compute_done = self._compute_done[lane]
+        h2d_done.synchronize()
+        host[:n].copy_(torch.from_numpy(planes))
+        if n < bucket:
+            host[n:].zero_()
+
+        try:
+            captured = self._wdl_graphs.get(bucket)
+            versions = self._sync_fused_if_needed()
+            if (
+                captured is not None
+                and self._wdl_graph_weight_versions.get(bucket) != versions
+            ):
+                self.invalidate_graphs()
+                self._sync_fused_if_needed(versions)
+                captured = None
+            if captured is None:
+                captured = self._capture_bucket_wdl(bucket)
+                self._wdl_graphs[bucket] = captured
+                self._wdl_graph_weight_versions[bucket] = versions
+            graph, static_input, logits, wdl = captured
+            with torch.cuda.stream(self._compute_stream):
+                static_input.copy_(host, non_blocking=True)
+                h2d_done.record(self._compute_stream)
+                graph.replay()
+                compute_done.record(self._compute_stream)
+            torch.cuda.current_stream(self.device).wait_event(compute_done)
+            return logits[:n], wdl[:n]
+        except (RuntimeError, torch.cuda.OutOfMemoryError):
+            self._wdl_graphs.pop(bucket, None)
+            self._wdl_unavailable_buckets.add(bucket)
+            self._fallback_count += 1
+            return self._eager_wdl(planes)
+
 
 class NetEvaluator:
     """Wraps a ChessNet for single-position inference used by MCTS."""
@@ -540,6 +688,10 @@ class NetEvaluator:
         self._gather_dev: torch.Tensor | None = None
         self._profile_cuda_events: tuple[torch.cuda.Event, ...] | None = None
         self._cuda_executor: CudaBatchExecutor | None = None
+
+    @property
+    def has_wdl(self) -> bool:
+        return bool(getattr(_unwrap_chessnet(self.net), "wdl_head", False))
 
     def invalidate_graphs(self) -> None:
         """Discard any captured CUDA graphs (e.g. right after training updates)."""
@@ -807,3 +959,178 @@ class NetEvaluator:
             profile.add_bytes("network.legal_gather", gathered.nbytes)
             profile.add_bytes("network.value_d2h", values.nbytes)
         return gathered, values
+
+    @torch.inference_mode()
+    def _forward_policy_wdl(
+        self, contiguous: np.ndarray
+    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """Run the net; return ``(logits, wdl_probs[N,3], used_eager_cuda_events)``."""
+        n = int(contiguous.shape[0])
+        profile = self.profile
+        if profile is not None:
+            profile.add_count("network.calls")
+            profile.add_count("network.positions", n)
+            profile.add_bytes("network.input", contiguous.nbytes)
+
+        use_wdl_head = self.has_wdl
+        cuda_events = (
+            profile is not None
+            and self._use_cuda_autocast
+            and self.graph_mode == "off"
+        )
+        h2d_start = h2d_end = forward_start = forward_end = None
+        if cuda_events:
+            if self._profile_cuda_events is None:
+                self._profile_cuda_events = tuple(
+                    torch.cuda.Event(enable_timing=True) for _ in range(4)
+                )
+            h2d_start, h2d_end, forward_start, forward_end = self._profile_cuda_events
+        forward_started = time.perf_counter() if profile is not None else 0.0
+        if self._use_cuda_autocast and self.graph_mode != "off":
+            if self._cuda_executor is None:
+                self._cuda_executor = CudaBatchExecutor(
+                    self.net,
+                    self.device,
+                    graph_mode=self.graph_mode,
+                    profile=profile,
+                    graph_buckets=self.graph_buckets,
+                )
+            logits, wdl = self._cuda_executor.forward_wdl(contiguous)
+        elif self._use_cuda_autocast:
+            if cuda_events:
+                h2d_start.record()
+            x = torch.from_numpy(contiguous).to(self.device).to(memory_format=torch.channels_last)
+            if cuda_events:
+                h2d_end.record()
+                forward_start.record()
+            with torch.autocast(device_type="cuda", dtype=torch.float16):
+                out = self.net(x, include_wdl=use_wdl_head)
+            if use_wdl_head:
+                logits, _value_logits, wdl_logits = out
+                wdl = ChessNet.wdl_from_logits(wdl_logits)
+            else:
+                logits, value_logits = out
+                wdl = ChessNet.scalar_to_wdl(self.net.value_from_logits(value_logits))
+            if cuda_events:
+                forward_end.record()
+        else:
+            x = torch.from_numpy(contiguous).to(self.device)
+            out = self.net(x, include_wdl=use_wdl_head)
+            if use_wdl_head:
+                logits, _value_logits, wdl_logits = out
+                wdl = ChessNet.wdl_from_logits(wdl_logits)
+            else:
+                logits, value_logits = out
+                wdl = ChessNet.scalar_to_wdl(self.net.value_from_logits(value_logits))
+        if profile is not None:
+            profile.add_seconds("network.forward_host", time.perf_counter() - forward_started)
+        if cuda_events:
+            profile.add_seconds("network.h2d_cuda", h2d_start.elapsed_time(h2d_end) / 1000.0)
+            profile.add_seconds(
+                "network.forward_cuda", forward_start.elapsed_time(forward_end) / 1000.0
+            )
+        return logits, wdl, cuda_events
+
+    @torch.inference_mode()
+    def evaluate_wdl(self, board: chess.Board) -> tuple[np.ndarray, np.ndarray]:
+        """Return (policy_logits over POLICY_SIZE, wdl_probs shape (3,))."""
+        planes = board_to_planes(board)[None, ...]
+        logits, wdl = self.evaluate_planes_wdl(planes)
+        return logits[0], wdl[0]
+
+    @torch.inference_mode()
+    def evaluate_planes_wdl(self, planes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Evaluate pre-encoded planes; return ``(logits (N, 4672), wdl (N, 3))``."""
+        contiguous, n = self._validate_planes(planes)
+        if n == 0:
+            return (
+                np.zeros((0, POLICY_SIZE), dtype=np.float32),
+                np.zeros((0, 3), dtype=np.float32),
+            )
+        profile = self.profile
+        assembly_started = time.perf_counter() if profile is not None else 0.0
+        if profile is not None:
+            profile.add_seconds("network.input_staging", time.perf_counter() - assembly_started)
+
+        logits, wdl, _cuda_events = self._forward_policy_wdl(contiguous)
+
+        policy_started = time.perf_counter() if profile is not None else 0.0
+        policy = logits.float().cpu().numpy()
+        if profile is not None:
+            profile.add_seconds(
+                "network.policy_d2h_and_sync_host",
+                time.perf_counter() - policy_started,
+            )
+            profile.add_bytes("network.policy_d2h", policy.nbytes)
+        value_started = time.perf_counter() if profile is not None else 0.0
+        wdl_np = wdl.float().cpu().numpy()
+        if profile is not None:
+            profile.add_seconds("network.value_d2h_host", time.perf_counter() - value_started)
+            profile.add_bytes("network.value_d2h", wdl_np.nbytes)
+        return policy, wdl_np
+
+    @torch.inference_mode()
+    def evaluate_legal_wdl(
+        self,
+        planes: np.ndarray,
+        legal_indices: np.ndarray,
+        legal_offsets: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Evaluate planes and return ``(legal_logits (L,), wdl (N, 3))``."""
+        contiguous, n = self._validate_planes(planes)
+        indices = np.asarray(legal_indices)
+        offsets = np.asarray(legal_offsets)
+        if not np.issubdtype(indices.dtype, np.integer):
+            raise ValueError("legal_indices must be an integer array")
+        if not np.issubdtype(offsets.dtype, np.integer):
+            raise ValueError("legal_offsets must be an integer array")
+        if offsets.shape != (n + 1,):
+            raise ValueError(f"legal_offsets must have shape ({n + 1},), got {offsets.shape}")
+        if int(offsets[0]) != 0 or int(offsets[-1]) != len(indices):
+            raise ValueError("legal_offsets must span legal_indices")
+        if np.any(offsets[1:] < offsets[:-1]):
+            raise ValueError("legal_offsets must be nondecreasing")
+        if len(indices) and (np.any(indices < 0) or np.any(indices >= POLICY_SIZE)):
+            raise ValueError("legal_indices contain an out-of-range policy index")
+        if n == 0:
+            return np.empty(0, dtype=np.float32), np.empty((0, 3), dtype=np.float32)
+
+        profile = self.profile
+        assembly_started = time.perf_counter() if profile is not None else 0.0
+        if profile is not None:
+            profile.add_seconds("network.input_staging", time.perf_counter() - assembly_started)
+
+        logits, wdl, _cuda_events = self._forward_policy_wdl(contiguous)
+
+        started = time.perf_counter() if profile is not None else 0.0
+        counts = np.diff(offsets.astype(np.int64, copy=False))
+        row_ids = np.repeat(np.arange(n, dtype=np.int64), counts)
+        linear_indices = row_ids * POLICY_SIZE + indices.astype(np.int64, copy=False)
+        device = logits.device
+        n_legal = len(indices)
+        if logits.is_cuda and n_legal > 0:
+            if self._gather_host is None or self._gather_host.numel() < n_legal:
+                cap = max(n_legal, 4096 if self._gather_host is None else self._gather_host.numel() * 2)
+                self._gather_host = torch.empty(cap, dtype=torch.int64, pin_memory=True)
+                self._gather_dev = torch.empty(cap, dtype=torch.int64, device=device)
+            host_view = self._gather_host[:n_legal]
+            host_view.copy_(torch.from_numpy(np.ascontiguousarray(linear_indices)))
+            assert self._gather_dev is not None
+            gather_t = self._gather_dev[:n_legal]
+            gather_t.copy_(host_view, non_blocking=True)
+        else:
+            gather_t = torch.from_numpy(np.ascontiguousarray(linear_indices)).to(device)
+        gathered_t = torch.take(logits, gather_t).float()
+        if self._use_cuda_autocast:
+            packed = torch.cat((gathered_t, wdl.reshape(-1).float())).cpu().numpy()
+            gathered = packed[:n_legal]
+            wdl_np = packed[n_legal:].reshape(n, 3)
+        else:
+            gathered = gathered_t.cpu().numpy()
+            wdl_np = wdl.float().cpu().numpy()
+        if profile is not None:
+            profile.add_seconds("network.legal_gather", time.perf_counter() - started)
+            profile.add_count("network.legal_gather_calls")
+            profile.add_bytes("network.legal_gather", gathered.nbytes)
+            profile.add_bytes("network.value_d2h", wdl_np.nbytes)
+        return gathered, wdl_np

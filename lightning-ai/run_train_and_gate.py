@@ -115,6 +115,8 @@ def main() -> None:
             gate_exploration_moves=int(TRAIN["gate_exploration_moves"]),
             gate_openings=str(TRAIN["gate_openings"]),
             draw_penalty=float(TRAIN["draw_penalty"]),
+            c_puct=float(TRAIN["c_puct"]),
+            fpu_reduction=float(TRAIN["fpu_reduction"]),
         )
     finally:
         maybe_stop_studio()

@@ -30,7 +30,7 @@ import torch.nn.functional as F
 from tqdm.auto import tqdm
 
 from .config import Config, MCTSConfig, NetConfig
-from .encoding import ENCODING_VERSION
+from .encoding import ENCODING_VERSION, legal_move_indices
 from .first_move_stats import (
     CSV_COLUMNS as FIRST_MOVE_CSV_COLUMNS,
     summarize_first_moves,
@@ -70,6 +70,7 @@ from .selfplay import (
 _SAMPLE_SHARD_PREFIX = "samples_iter_"
 _SAMPLE_SHARD_SUFFIX = ".npz"
 _WDL_SCHEMA = "stm_wdl_v1"
+_WDL_PROB_SCHEMA = "stm_wdl_prob_v2"
 
 TRAINING_METRICS_COLUMNS = (
     "iter",
@@ -291,6 +292,42 @@ def _load_matching_state_dict(module: torch.nn.Module, state_dict: dict,
               f"reinitialized {reinitialized}, skipped {skipped}")
 
 
+def build_adamw(
+    net: torch.nn.Module, *, lr: float, weight_decay: float
+) -> torch.optim.AdamW:
+    """AdamW with weight decay restricted to >=2D weight tensors (excludes BN/biases)."""
+    decay_params: list[torch.nn.Parameter] = []
+    no_decay_params: list[torch.nn.Parameter] = []
+    for param in net.parameters():
+        if not param.requires_grad:
+            continue
+        if param.ndim >= 2:
+            decay_params.append(param)
+        else:
+            no_decay_params.append(param)
+    groups: list[dict[str, object]] = []
+    if decay_params:
+        groups.append({"params": decay_params, "weight_decay": float(weight_decay)})
+    if no_decay_params:
+        groups.append({"params": no_decay_params, "weight_decay": 0.0})
+    return torch.optim.AdamW(groups, lr=float(lr))
+
+
+def _load_optimizer_state_compat(
+    optimizer: torch.optim.Optimizer, saved_state: dict
+) -> bool:
+    """Load optimizer state when param group count matches; warn and reset otherwise."""
+    saved_groups = saved_state.get("param_groups") if isinstance(saved_state, dict) else None
+    if isinstance(saved_groups, list) and len(saved_groups) != len(optimizer.param_groups):
+        print(
+            f"warning: checkpoint optimizer has {len(saved_groups)} param group(s) vs "
+            f"{len(optimizer.param_groups)} current; using fresh AdamW state"
+        )
+        return False
+    optimizer.load_state_dict(saved_state)
+    return True
+
+
 def train_step(net: ChessNet, optimizer, batch: list[Sample], device: str,
                scaler: torch.cuda.amp.GradScaler | None = None,
                grad_clip: float = 10.0,
@@ -299,6 +336,9 @@ def train_step(net: ChessNet, optimizer, batch: list[Sample], device: str,
     use_cuda = device.startswith("cuda")
     wdl_coef_f = float(wdl_coef)
     has_wdl_head = _module_has_wdl_head(net)
+    use_wdl_primary = has_wdl_head and bool(batch) and all(
+        s.wdl_probs is not None for s in batch
+    )
     if wdl_coef_f > 0.0 and not has_wdl_head:
         raise ValueError(
             "wdl_coef > 0 requires a network with wdl_head enabled "
@@ -315,35 +355,50 @@ def train_step(net: ChessNet, optimizer, batch: list[Sample], device: str,
 
         # Always enter through module __call__ so torch.compile can capture the
         # active WDL path. A zero coefficient leaves the auxiliary head idle.
-        use_wdl_aux = has_wdl_head and wdl_coef_f > 0.0
-        if use_wdl_aux:
+        use_wdl_aux = (not use_wdl_primary) and has_wdl_head and wdl_coef_f > 0.0
+        if use_wdl_primary or use_wdl_aux:
             logits, value_logits, wdl_logits = net(planes, include_wdl=True)
         else:
             logits, value_logits = net(planes)
             wdl_logits = None
 
-        value = model.value_from_logits(value_logits)
         log_probs = F.log_softmax(logits, dim=1)
         policy_loss = -(target_pi * log_probs).sum(dim=1).mean()
-        value_log_probs = F.log_softmax(value_logits, dim=1)
-        bins = max(2, int(model.value_support.numel()))
-        bin_width = 2.0 / (bins - 1)
-        sigma = 0.75 * bin_width
-        target_v_dist = _gaussian_value_targets(target_v, model.value_support, sigma)
-        value_loss = -(target_v_dist * value_log_probs).sum(dim=1).mean()
 
         wdl_loss_t = torch.zeros((), device=device, dtype=policy_loss.dtype)
         target_wdl: torch.Tensor | None = None
         valid_wdl: torch.Tensor | None = None
-        if wdl_logits is not None:
-            target_wdl = torch.tensor(
-                [int(s.wdl) for s in batch], dtype=torch.long, device=device
-            )
-            valid_wdl = target_wdl >= 0
-            if bool(valid_wdl.any()):
-                wdl_loss_t = F.cross_entropy(wdl_logits[valid_wdl], target_wdl[valid_wdl])
+        target_wdl_probs: torch.Tensor | None = None
 
-        loss = policy_loss + float(value_coef) * value_loss + wdl_coef_f * wdl_loss_t
+        if use_wdl_primary:
+            assert wdl_logits is not None
+            target_wdl_probs = torch.tensor(
+                [s.wdl_probs for s in batch], dtype=torch.float32, device=device
+            )
+            wdl_log_probs = F.log_softmax(wdl_logits, dim=1)
+            value_loss = -(target_wdl_probs * wdl_log_probs).sum(dim=1).mean()
+            wdl_loss_t = value_loss
+            wdl_pred = F.softmax(wdl_logits.float(), dim=1)
+            value = wdl_pred[:, 0] - wdl_pred[:, 2]
+            loss = policy_loss + float(value_coef) * value_loss
+        else:
+            value = model.value_from_logits(value_logits)
+            value_log_probs = F.log_softmax(value_logits, dim=1)
+            bins = max(2, int(model.value_support.numel()))
+            bin_width = 2.0 / (bins - 1)
+            sigma = 0.75 * bin_width
+            target_v_dist = _gaussian_value_targets(target_v, model.value_support, sigma)
+            value_loss = -(target_v_dist * value_log_probs).sum(dim=1).mean()
+
+            if wdl_logits is not None:
+                target_wdl = torch.tensor(
+                    [int(s.wdl) for s in batch], dtype=torch.long, device=device
+                )
+                valid_wdl = target_wdl >= 0
+                if bool(valid_wdl.any()):
+                    wdl_loss_t = F.cross_entropy(wdl_logits[valid_wdl], target_wdl[valid_wdl])
+
+            loss = policy_loss + float(value_coef) * value_loss + wdl_coef_f * wdl_loss_t
 
     optimizer.zero_grad()
     if scaler is not None:
@@ -370,7 +425,13 @@ def train_step(net: ChessNet, optimizer, batch: list[Sample], device: str,
         wdl_loss_val = 0.0
         wdl_accuracy = 0.0
         wdl_labeled_fraction = 0.0
-        if wdl_logits is not None and target_wdl is not None and valid_wdl is not None:
+        if use_wdl_primary and wdl_logits is not None and target_wdl_probs is not None:
+            wdl_labeled_fraction = 1.0
+            wdl_loss_val = float(wdl_loss_t.float().item())
+            pred = torch.argmax(wdl_logits, dim=1)
+            tgt_cls = torch.argmax(target_wdl_probs, dim=1)
+            wdl_accuracy = float((pred == tgt_cls).float().mean().item())
+        elif wdl_logits is not None and target_wdl is not None and valid_wdl is not None:
             wdl_labeled_fraction = float(valid_wdl.float().mean().item())
             if bool(valid_wdl.any()):
                 wdl_loss_val = float(wdl_loss_t.float().item())
@@ -1367,15 +1428,15 @@ def play_match(net_a: ChessNet, net_b: ChessNet, cfg: Config,
     match_cfg.beauty.enabled = False
     # Strength gates use normal chess: draws score 0.5, search treats draws as 0.
     match_cfg.mcts.draw_contempt = 0.0
+    match_cfg.mcts.football_contempt = False
+    match_cfg.mcts.root_policy_temp = 1.0
     # Pin claim_draw so gates always match self-play search (Config default True).
     match_cfg.mcts.claim_draw = True
-    # Keep gate PUCT/FPU on Config defaults so Elo ladder stays comparable when
-    # self-play retunes search hyperparameters.
-    match_cfg.mcts.c_puct = MCTSConfig().c_puct
-    match_cfg.mcts.fpu_reduction = MCTSConfig().fpu_reduction
-    # Never inherit self-play Playout Cap Randomization into strength gates.
+    # Never inherit self-play Playout Cap Randomization or visit-sampling into gates.
     match_cfg.train.fast_sims = 0
     match_cfg.train.full_search_prob = 1.0
+    match_cfg.train.reuse_tree = False
+    match_cfg.train.sample_from_visits = False
     # No artificial ply cap — Syzygy, 50-move, threefold, etc. end games naturally.
     match_cfg.train.max_game_moves = 10_000
     # Disable resignation during strength evaluation matches
@@ -1843,6 +1904,11 @@ def _save_sample_shard(
     if bool(np.any(wdl >= 0)):
         payload["wdl"] = wdl
         payload["wdl_schema"] = np.array([_WDL_SCHEMA], dtype=np.str_)
+    if value_target == "wdl_q_z" and all(s.wdl_probs is not None for s in samples):
+        payload["wdl_probs"] = np.array(
+            [s.wdl_probs for s in samples], dtype=np.float16
+        )
+        payload["wdl_probs_schema"] = np.array([_WDL_PROB_SCHEMA], dtype=np.str_)
     fd, tmp_path = tempfile.mkstemp(dir=ckpt_dir, suffix=".npz")
     os.close(fd)
     try:
@@ -1876,6 +1942,15 @@ def _shard_wdl_schema(data: np.lib.npyio.NpzFile) -> str | None:
     if "wdl_schema" not in data:
         return None
     raw = np.asarray(data["wdl_schema"]).reshape(-1)
+    if raw.size == 0:
+        return None
+    return str(raw[0])
+
+
+def _shard_wdl_probs_schema(data: np.lib.npyio.NpzFile) -> str | None:
+    if "wdl_probs_schema" not in data:
+        return None
+    raw = np.asarray(data["wdl_probs_schema"]).reshape(-1)
     if raw.size == 0:
         return None
     return str(raw[0])
@@ -1950,10 +2025,35 @@ def _load_sample_shard(
                         f"(wdl_schema={schema_label} != {_WDL_SCHEMA})"
                     )
                     return []
+            wdl_probs = data["wdl_probs"] if "wdl_probs" in data else None
+            if wdl_probs is not None:
+                prob_schema = _shard_wdl_probs_schema(data)
+                if prob_schema != _WDL_PROB_SCHEMA:
+                    schema_label = prob_schema if prob_schema is not None else "missing"
+                    print(
+                        f"warning: skipping shard {os.path.basename(path)} "
+                        f"(wdl_probs_schema={schema_label} != {_WDL_PROB_SCHEMA})"
+                    )
+                    return []
+            elif expected_value_target == "wdl_q_z":
+                print(
+                    f"warning: skipping shard {os.path.basename(path)} "
+                    "(missing wdl_probs for value_target=wdl_q_z)"
+                )
+                return []
             samples: list[Sample] = []
             for i in range(values.shape[0]):
                 source_iter = int(source_iters[i]) if source_iters is not None else 0
                 wdl = int(wdls[i]) if wdls is not None else WDL_UNLABELED
+                row_wdl_probs = (
+                    (
+                        float(wdl_probs[i, 0]),
+                        float(wdl_probs[i, 1]),
+                        float(wdl_probs[i, 2]),
+                    )
+                    if wdl_probs is not None
+                    else None
+                )
                 samples.append(
                     Sample(
                         planes=planes[i],
@@ -1962,6 +2062,7 @@ def _load_sample_shard(
                         value=float(values[i]),
                         source_iter=source_iter,
                         wdl=wdl,
+                        wdl_probs=row_wdl_probs,
                     )
                 )
             return samples
@@ -2007,6 +2108,10 @@ def _is_incompatible_shard(
             ):
                 return True
             if "wdl" in data and _shard_wdl_schema(data) != _WDL_SCHEMA:
+                return True
+            if "wdl_probs" in data and _shard_wdl_probs_schema(data) != _WDL_PROB_SCHEMA:
+                return True
+            if expected_value_target == "wdl_q_z" and "wdl_probs" not in data:
                 return True
             return False
     except (ValueError, OSError, EOFError, zipfile.BadZipFile, KeyError):
@@ -2253,8 +2358,28 @@ def main() -> None:
     parser.add_argument("--draw-penalty", type=float, default=None,
                         help="target for draw outcomes (C2 shaping)")
     parser.add_argument(
-        "--value-target", choices=("outcome", "root_q", "q_z"), default=None,
-        help="self-play value labels: outcome, per-ply MCTS root Q, or soft Q+Z blend",
+        "--value-target", choices=("outcome", "root_q", "q_z", "wdl_q_z"), default=None,
+        help="self-play value labels: outcome, per-ply MCTS root Q, soft Q+Z, or soft WDL Q+Z blend",
+    )
+    parser.add_argument(
+        "--football-contempt",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="exact Football 3-1-0 MaxN search contempt (both sides score W-L-c*D)",
+    )
+    parser.add_argument(
+        "--root-policy-temp", type=float, default=None,
+        help="root prior softmax temperature during noisy self-play (>1 softens priors; default 1.0)",
+    )
+    parser.add_argument(
+        "--sample-from-visits",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="blunder-free opening exploration: sample moves strictly from root visit counts",
+    )
+    parser.add_argument(
+        "--exploration-moves", type=int, default=None,
+        help="sample moves during first N plies in self-play, then argmax (default 20)",
     )
     parser.add_argument(
         "--value-q-ratio", type=float, default=None,
@@ -2483,6 +2608,18 @@ def main() -> None:
         cfg.train.draw_penalty = args.draw_penalty
     if args.value_target is not None:
         cfg.train.value_target = args.value_target
+    if args.football_contempt is not None:
+        cfg.mcts.football_contempt = bool(args.football_contempt)
+    if args.root_policy_temp is not None:
+        if float(args.root_policy_temp) <= 0.0:
+            raise ValueError("--root-policy-temp must be > 0")
+        cfg.mcts.root_policy_temp = float(args.root_policy_temp)
+    if args.sample_from_visits is not None:
+        cfg.train.sample_from_visits = bool(args.sample_from_visits)
+    if args.exploration_moves is not None:
+        if int(args.exploration_moves) < 0:
+            raise ValueError("--exploration-moves must be >= 0")
+        cfg.train.exploration_moves = int(args.exploration_moves)
     if args.value_q_ratio is not None:
         cfg.train.value_q_ratio = float(args.value_q_ratio)
     if not 0.0 <= cfg.train.value_q_ratio <= 1.0:
@@ -2579,6 +2716,10 @@ def main() -> None:
         raise ValueError(
             "--wdl-coef > 0 requires --wdl-head or a WDL-stamped checkpoint"
         )
+    if cfg.train.value_target == "wdl_q_z" and not cfg.net.wdl_head:
+        raise ValueError(
+            "--value-target wdl_q_z requires --wdl-head or a WDL-stamped checkpoint"
+        )
     # Banner after resume restore so wdl_head/wdl_coef/net match actual training.
     print(
         "config: "
@@ -2604,6 +2745,10 @@ def main() -> None:
         f"tb_max_pieces={cfg.train.tb_max_pieces} "
         f"syzygy_path={cfg.train.syzygy_path or 'off'} "
         f"draw_penalty={cfg.train.draw_penalty:.3f} "
+        f"football_contempt={int(cfg.mcts.football_contempt)} "
+        f"root_policy_temp={cfg.mcts.root_policy_temp:.2f} "
+        f"sample_from_visits={int(cfg.train.sample_from_visits)} "
+        f"exploration_moves={cfg.train.exploration_moves} "
         f"value_target={cfg.train.value_target} "
         f"value_q_ratio={cfg.train.value_q_ratio:.3f} "
         f"value_coef={cfg.train.value_coef:.3f} "
@@ -2643,12 +2788,13 @@ def main() -> None:
         else:
             print("warning: torch.compile is unavailable in this runtime; continuing without compile")
 
-    optimizer = torch.optim.AdamW(net.parameters(), lr=cfg.train.learning_rate,
-                                  weight_decay=cfg.train.weight_decay)
+    optimizer = build_adamw(
+        net, lr=cfg.train.learning_rate, weight_decay=cfg.train.weight_decay
+    )
     if (state is not None and isinstance(state, dict) and "optimizer" in state
             and not args.reset_optimizer):
-        optimizer.load_state_dict(state["optimizer"])
-        print("resumed optimizer state")
+        if _load_optimizer_state_compat(optimizer, state["optimizer"]):
+            print("resumed optimizer state")
     elif args.reset_optimizer:
         print("reset optimizer state (fresh Adam)")
     scaler: torch.cuda.amp.GradScaler | None = None
@@ -2965,6 +3111,34 @@ def main() -> None:
                   f"{wdl_progress} "
                   f"| selfplay {selfplay_dt:.1f}s train {train_dt:.1f}s"
                   f"| {dt:.1f}s", flush=True)
+            try:
+                _sp_board = chess.Board()
+                _sp_legal = legal_move_indices(_sp_board)
+                if evaluator.has_wdl:
+                    _sp_logits, _sp_wdl = evaluator.evaluate_wdl(_sp_board)
+                    _sp_wdl_txt = (
+                        f" wdl={float(_sp_wdl[0]):.2f}/{float(_sp_wdl[1]):.2f}/{float(_sp_wdl[2]):.2f}"
+                    )
+                else:
+                    _sp_logits, _sp_v = evaluator.evaluate(_sp_board)
+                    _sp_wdl_txt = f" v={float(_sp_v):+.2f}"
+                _sp_idxs = list(_sp_legal.keys())
+                _sp_raw = np.take(_sp_logits, _sp_idxs).astype(np.float64)
+                _sp_raw -= _sp_raw.max()
+                _sp_p = np.exp(_sp_raw)
+                _sp_p /= _sp_p.sum()
+                _sp_h = float(-np.sum(_sp_p * np.log(np.clip(_sp_p, 1e-12, None))))
+                _sp_top = sorted(
+                    zip(_sp_p, (_sp_legal[i].uci() for i in _sp_idxs)),
+                    reverse=True,
+                )[:4]
+                _sp_top_txt = " ".join(f"{mv}:{pr:.2f}" for pr, mv in _sp_top)
+                print(
+                    f"  startpos prior: H={_sp_h:.2f} top=[{_sp_top_txt}]{_sp_wdl_txt}",
+                    flush=True,
+                )
+            except Exception:
+                pass
 
             # Log training metrics before the gate so OOM during gating still
             # preserves this iteration's row (winrate_vs_prev patched after gate).

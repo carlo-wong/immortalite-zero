@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -79,8 +80,8 @@ GameActorBatch::GameActorBatch(int game_count, const GameActorConfig& actor_cfg,
     throw std::invalid_argument("a_is_white length must match game_count");
   }
   if (actor_cfg_.value_target != "outcome" && actor_cfg_.value_target != "root_q" &&
-      actor_cfg_.value_target != "q_z") {
-    throw std::invalid_argument("value_target must be 'outcome', 'root_q', or 'q_z'");
+      actor_cfg_.value_target != "q_z" && actor_cfg_.value_target != "wdl_q_z") {
+    throw std::invalid_argument("value_target must be 'outcome', 'root_q', 'q_z', or 'wdl_q_z'");
   }
   if (actor_cfg_.value_q_ratio < 0.0f || actor_cfg_.value_q_ratio > 1.0f) {
     throw std::invalid_argument("value_q_ratio must be in [0, 1]");
@@ -127,7 +128,7 @@ GameActorBatch::~GameActorBatch() = default;
 
 void GameActorBatch::advance(Actor& actor) {
   while (actor.state != GameActorState::Completed) {
-    const Outcome outcome = actor.board.outcome(actor_cfg_.claim_draw);
+    const Outcome outcome = actor.board.mcts_outcome(actor_cfg_.claim_draw, false);
     if (outcome.is_terminal()) {
       actor.termination = termination_name(outcome);
       actor.winner = outcome.winner;
@@ -323,10 +324,15 @@ bool GameActorBatch::finish_search_step(Actor& actor) {
       sample.policy[static_cast<size_t>(result.indices[i])] = static_cast<float>(improved[i]);
     }
     sample.player = actor.board.side_to_move();
-    double visit_sum = std::accumulate(result.visits.begin(), result.visits.end(), 0.0);
-    double q_sum = 0.0;
-    for (size_t i = 0; i < result.visits.size(); ++i) q_sum += result.visits[i] * result.q_values[i];
-    sample.root_q = static_cast<float>(visit_sum > 0.0 ? q_sum / visit_sum : result.root_value);
+    sample.root_wdl = result.searched_root_wdl;
+    if (actor_cfg_.value_target == "wdl_q_z") {
+      sample.root_q = sample.root_wdl[0] - sample.root_wdl[2];
+    } else {
+      double visit_sum = std::accumulate(result.visits.begin(), result.visits.end(), 0.0);
+      double q_sum = 0.0;
+      for (size_t i = 0; i < result.visits.size(); ++i) q_sum += result.visits[i] * result.q_values[i];
+      sample.root_q = static_cast<float>(visit_sum > 0.0 ? q_sum / visit_sum : result.root_value);
+    }
     sample.policy_surprise = static_cast<float>(
         policy_kl_target_from_prior(result.clean_priors, improved));
     actor.last_root_value = sample.root_q;
@@ -348,19 +354,53 @@ bool GameActorBatch::finish_search_step(Actor& actor) {
 
   size_t chosen = 0;
   if (actor.move_count < actor_cfg_.exploration_moves) {
-    std::vector<double> probs = improved;
-    if (actor_cfg_.move_temperature_plies > 0 &&
-        actor.move_count < actor_cfg_.move_temperature_plies &&
-        std::abs(actor_cfg_.move_temperature - 1.0f) > 1e-12f) {
-      double sum = 0.0;
-      for (double& p : probs) {
-        p = std::pow(std::max(p, 1e-12), 1.0 / actor_cfg_.move_temperature);
-        sum += p;
+    if (actor_cfg_.sample_from_visits) {
+      const float temp =
+          (actor_cfg_.move_temperature_plies > 0 &&
+           actor.move_count < actor_cfg_.move_temperature_plies)
+              ? std::max(actor_cfg_.move_temperature, 1e-3f)
+              : 0.5f;
+      std::vector<double> probs(result.visits.size(), 0.0);
+      const double inv_t = 1.0 / static_cast<double>(temp);
+      double max_lv = -std::numeric_limits<double>::infinity();
+      for (size_t i = 0; i < result.visits.size(); ++i) {
+        if (result.visits[i] > 0.0) {
+          const double lv = std::log(result.visits[i]) * inv_t;
+          if (lv > max_lv) max_lv = lv;
+        }
       }
-      for (double& p : probs) p /= sum;
+      double sum = 0.0;
+      if (std::isfinite(max_lv)) {
+        for (size_t i = 0; i < result.visits.size(); ++i) {
+          if (result.visits[i] > 0.0) {
+            probs[i] = std::exp(std::log(result.visits[i]) * inv_t - max_lv);
+            sum += probs[i];
+          }
+        }
+      }
+      if (sum > 0.0 && std::isfinite(sum)) {
+        for (double& p : probs) p /= sum;
+        std::discrete_distribution<size_t> dist(probs.begin(), probs.end());
+        chosen = dist(actor.rng);
+      } else {
+        std::discrete_distribution<size_t> dist(improved.begin(), improved.end());
+        chosen = dist(actor.rng);
+      }
+    } else {
+      std::vector<double> probs = improved;
+      if (actor_cfg_.move_temperature_plies > 0 &&
+          actor.move_count < actor_cfg_.move_temperature_plies &&
+          std::abs(actor_cfg_.move_temperature - 1.0f) > 1e-12f) {
+        double sum = 0.0;
+        for (double& p : probs) {
+          p = std::pow(std::max(p, 1e-12), 1.0 / actor_cfg_.move_temperature);
+          sum += p;
+        }
+        for (double& p : probs) p /= sum;
+      }
+      std::discrete_distribution<size_t> dist(probs.begin(), probs.end());
+      chosen = dist(actor.rng);
     }
-    std::discrete_distribution<size_t> dist(probs.begin(), probs.end());
-    chosen = dist(actor.rng);
   } else {
     chosen = static_cast<size_t>(std::distance(
         result.visits.begin(), std::max_element(result.visits.begin(), result.visits.end())));
@@ -415,6 +455,33 @@ void GameActorBatch::apply_eval(const std::vector<int>& actor_ids, const float* 
   }
 }
 
+void GameActorBatch::apply_eval_wdl(const std::vector<int>& actor_ids, const float* logits,
+                                    const float* wdl, int n) {
+  if (n != static_cast<int>(actor_ids.size()) || logits == nullptr || wdl == nullptr) {
+    throw std::invalid_argument("wdl eval batch shape");
+  }
+  begin_eval_validation();
+  for (int id : actor_ids) {
+    validate_pending_actor(id);
+  }
+  struct PendingCleanup {
+    GameActorBatch* self;
+    ~PendingCleanup() {
+      std::erase_if(self->last_eval_actor_ids_, [&](int id) {
+        return self->pending_eval_actor_[static_cast<size_t>(id)] == 0;
+      });
+    }
+  } cleanup{this};
+  for (int row = 0; row < n; ++row) {
+    const int id = actor_ids[static_cast<size_t>(row)];
+    Actor& actor = *actors_[static_cast<size_t>(id)];
+    pending_eval_actor_[static_cast<size_t>(id)] = 0;
+    actor.session->apply_eval_wdl(logits + static_cast<size_t>(row) * POLICY_SIZE,
+                                  wdl + static_cast<size_t>(row) * 3, 1);
+    if (actor.session->done()) finish_search(actor);
+  }
+}
+
 void GameActorBatch::apply_eval_legal(const std::vector<int>& actor_ids, const float* legal_logits,
                                       const int* offsets, const float* values, int n) {
   if (n != static_cast<int>(actor_ids.size()) || legal_logits == nullptr || offsets == nullptr ||
@@ -448,10 +515,84 @@ void GameActorBatch::apply_eval_legal(const std::vector<int>& actor_ids, const f
   }
 }
 
+void GameActorBatch::apply_eval_legal_wdl(const std::vector<int>& actor_ids,
+                                          const float* legal_logits, const int* offsets,
+                                          const float* wdl, int n) {
+  if (n != static_cast<int>(actor_ids.size()) || legal_logits == nullptr || offsets == nullptr ||
+      wdl == nullptr) throw std::invalid_argument("legal wdl eval batch shape");
+  if (offsets[0] != 0) throw std::invalid_argument("legal offsets must start at zero");
+  begin_eval_validation();
+  for (int row = 0; row < n; ++row) {
+    const int id = actor_ids[static_cast<size_t>(row)];
+    const Actor& actor = validate_pending_actor(id);
+    const int start = offsets[row], end = offsets[row + 1];
+    if (start < 0 || end < start ||
+        end - start != static_cast<int>(actor.session->pending_legal_indices().size())) {
+      throw std::invalid_argument("legal offsets do not match pending legal moves");
+    }
+  }
+  struct PendingCleanup {
+    GameActorBatch* self;
+    ~PendingCleanup() {
+      std::erase_if(self->last_eval_actor_ids_, [&](int id) {
+        return self->pending_eval_actor_[static_cast<size_t>(id)] == 0;
+      });
+    }
+  } cleanup{this};
+  for (int row = 0; row < n; ++row) {
+    const int id = actor_ids[static_cast<size_t>(row)];
+    Actor& actor = *actors_[static_cast<size_t>(id)];
+    const int start = offsets[row], end = offsets[row + 1];
+    pending_eval_actor_[static_cast<size_t>(id)] = 0;
+    const float* row_wdl = wdl + static_cast<size_t>(row) * 3;
+    actor.session->apply_eval_legal_wdl(legal_logits + start, end - start,
+                                        row_wdl[0], row_wdl[1], row_wdl[2]);
+    if (actor.session->done()) finish_search(actor);
+  }
+}
+
 void GameActorBatch::complete(Actor& actor) {
   if (actor.state == GameActorState::Completed) return;
-  if (actor_cfg_.value_target == "root_q") {
-    for (auto& sample : actor.samples) sample.value = sample.root_q;
+  if (actor_cfg_.value_target == "wdl_q_z") {
+    const float alpha = actor_cfg_.value_q_ratio;
+    const bool is_max_moves = (actor.termination == "max_moves" && !actor.samples.empty());
+    const bool is_decisive = (actor.termination == "checkmate" || actor.termination == "resign" ||
+                              actor.termination == "tablebase_win");
+    const Color last_player = is_max_moves ? actor.samples.back().player : WHITE;
+    const std::array<float, 3> last_wdl =
+        is_max_moves ? actor.samples.back().root_wdl : std::array<float, 3>{0.0f, 1.0f, 0.0f};
+    for (auto& sample : actor.samples) {
+      std::array<float, 3> z_wdl = {0.0f, 1.0f, 0.0f};
+      if (is_max_moves) {
+        z_wdl = (sample.player == last_player)
+                    ? last_wdl
+                    : std::array<float, 3>{last_wdl[2], last_wdl[1], last_wdl[0]};
+      } else if (is_decisive) {
+        z_wdl = (sample.player == actor.winner)
+                    ? std::array<float, 3>{1.0f, 0.0f, 0.0f}
+                    : std::array<float, 3>{0.0f, 0.0f, 1.0f};
+      }
+      float w = alpha * sample.root_wdl[0] + (1.0f - alpha) * z_wdl[0];
+      float d = alpha * sample.root_wdl[1] + (1.0f - alpha) * z_wdl[1];
+      float l = alpha * sample.root_wdl[2] + (1.0f - alpha) * z_wdl[2];
+      const float s = w + d + l;
+      if (s > 0.0f) {
+        w /= s;
+        d /= s;
+        l /= s;
+      } else {
+        w = 0.5f;
+        d = 0.0f;
+        l = 0.5f;
+      }
+      sample.wdl = {w, d, l};
+      sample.value = w - l;
+    }
+  } else if (actor_cfg_.value_target == "root_q") {
+    for (auto& sample : actor.samples) {
+      sample.value = sample.root_q;
+      sample.wdl = sample.root_wdl;
+    }
   } else {
     // Outcome z (also the Z side of soft Q+Z).
     if (actor.termination == "max_moves" && !actor.samples.empty()) {
@@ -482,6 +623,10 @@ void GameActorBatch::complete(Actor& actor) {
       for (auto& sample : actor.samples) {
         sample.value = alpha * sample.root_q + (1.0f - alpha) * sample.value;
       }
+    }
+    for (auto& sample : actor.samples) {
+      const float v = std::clamp(sample.value, -1.0f, 1.0f);
+      sample.wdl = {0.5f * (1.0f + v), 0.0f, 0.5f * (1.0f - v)};
     }
   }
   actor.session.reset();

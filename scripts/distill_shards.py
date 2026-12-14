@@ -43,10 +43,24 @@ from engine.train import (
     DriveDisconnectedError,
     _gaussian_value_targets,
     _is_transport_disconnect,
+    build_adamw,
     save_checkpoint,
 )
 
 _SHARD_RE = re.compile(r"^samples_iter_(\d+)\.npz$")
+
+
+def scalar_to_soft_wdl(values: torch.Tensor, *, draw_peak: float = 0.20) -> torch.Tensor:
+    """Map scalar v in [-1, 1] onto a calibrated WDL simplex (W, D, L).
+
+    Exact expectation identity: W - L == v for every v in [-1, 1], with smooth
+    draw mass peaking at ``draw_peak`` around v=0 and vanishing at |v|=1.
+    """
+    v = values.float().clamp(-1.0, 1.0)
+    d = float(draw_peak) * (1.0 - v * v)
+    w = 0.5 * (1.0 + v - d)
+    l = 0.5 * (1.0 - v - d)
+    return torch.stack((w, d, l), dim=-1)
 
 
 def discover_shards(
@@ -172,7 +186,8 @@ def distill_from_shards(
     n_params = sum(p.numel() for p in net.parameters())
     print(
         f"distill: net={net_cfg.blocks}x{net_cfg.filters} "
-        f"(se={net_cfg.se_channels}, policy={net_cfg.policy_head}, value={net_cfg.value_head}) "
+        f"(se={net_cfg.se_channels}, policy={net_cfg.policy_head}, value={net_cfg.value_head}, "
+        f"wdl_head={int(net_cfg.wdl_head)}) "
         f"params={n_params:,} device={device}"
     )
     print(
@@ -180,7 +195,7 @@ def distill_from_shards(
         f"chunk_shards={chunk_shards}, epochs={epochs}, batch_size={batch_size}"
     )
 
-    optimizer = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=weight_decay)
+    optimizer = build_adamw(net, lr=lr, weight_decay=weight_decay)
     scaler = torch.amp.GradScaler("cuda") if use_cuda else None
 
     bins = max(2, int(net.value_support.numel()))
@@ -256,13 +271,22 @@ def distill_from_shards(
                 bv = bv.clamp(-1.0, 1.0)
 
                 with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_cuda):
-                    logits, value_logits = net(bx)
-                    log_probs = F.log_softmax(logits, dim=1)
-                    policy_loss = -(bpi * log_probs).sum(dim=1).mean()
-                    value_log_probs = F.log_softmax(value_logits, dim=1)
-                    target_v_dist = _gaussian_value_targets(bv, net.value_support, sigma)
-                    value_loss = -(target_v_dist * value_log_probs).sum(dim=1).mean()
-                    loss = policy_loss + float(value_coef) * value_loss
+                    if net_cfg.wdl_head:
+                        logits, _value_logits, wdl_logits = net(bx, include_wdl=True)
+                        log_probs = F.log_softmax(logits, dim=1)
+                        policy_loss = -(bpi * log_probs).sum(dim=1).mean()
+                        wdl_log_probs = F.log_softmax(wdl_logits, dim=1)
+                        target_wdl = scalar_to_soft_wdl(bv)
+                        value_loss = -(target_wdl * wdl_log_probs).sum(dim=1).mean()
+                        loss = policy_loss + float(value_coef) * value_loss
+                    else:
+                        logits, value_logits = net(bx)
+                        log_probs = F.log_softmax(logits, dim=1)
+                        policy_loss = -(bpi * log_probs).sum(dim=1).mean()
+                        value_log_probs = F.log_softmax(value_logits, dim=1)
+                        target_v_dist = _gaussian_value_targets(bv, net.value_support, sigma)
+                        value_loss = -(target_v_dist * value_log_probs).sum(dim=1).mean()
+                        loss = policy_loss + float(value_coef) * value_loss
 
                 optimizer.zero_grad(set_to_none=True)
                 if scaler is not None:
@@ -277,7 +301,11 @@ def distill_from_shards(
                     optimizer.step()
 
                 with torch.no_grad():
-                    val_pred = net.value_from_logits(value_logits).float()
+                    if net_cfg.wdl_head:
+                        wdl_p = F.softmax(wdl_logits.float(), dim=1)
+                        val_pred = wdl_p[:, 0] - wdl_p[:, 2]
+                    else:
+                        val_pred = net.value_from_logits(value_logits).float()
                     top1 = float((torch.argmax(logits, dim=1) == torch.argmax(bpi, dim=1)).float().mean().item())
                     vsign = float((torch.sign(val_pred) == torch.sign(bv)).float().mean().item())
                     pl_f = float(policy_loss.item())
@@ -345,6 +373,7 @@ def main() -> None:
     parser.add_argument("--se-channels", type=int, default=32)
     parser.add_argument("--policy-head", choices=("fc", "conv"), default="conv")
     parser.add_argument("--value-head", choices=("fc", "gap"), default="gap")
+    parser.add_argument("--wdl-head", action="store_true", help="enable primary 3-class WDL head")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--min-iter", type=int, default=None)
     parser.add_argument("--max-iter", type=int, default=None)
@@ -357,7 +386,11 @@ def main() -> None:
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--value-coef", type=float, default=1.0)
     parser.add_argument("--grad-clip", type=float, default=10.0)
-    parser.add_argument("--stamp-value-target", choices=("outcome", "root_q", "q_z"), default="q_z")
+    parser.add_argument(
+        "--stamp-value-target",
+        choices=("outcome", "root_q", "q_z", "wdl_q_z"),
+        default="q_z",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-steps", type=int, default=0, help="optional step cap (0=full epochs)")
     args = parser.parse_args()
@@ -366,7 +399,7 @@ def main() -> None:
         blocks=args.blocks,
         filters=args.filters,
         value_bins=args.value_bins,
-        wdl_head=False,
+        wdl_head=bool(args.wdl_head),
         se_channels=args.se_channels,
         policy_head=args.policy_head,
         value_head=args.value_head,

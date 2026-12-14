@@ -47,6 +47,8 @@ immortalite::MctsConfig config_from_dict(const py::dict& d) {
   get_f("gumbel_c_visit", cfg.gumbel_c_visit);
   get_f("gumbel_c_scale", cfg.gumbel_c_scale);
   get_f("draw_contempt", cfg.draw_contempt);
+  get_b("football_contempt", cfg.football_contempt);
+  get_f("root_policy_temp", cfg.root_policy_temp);
   get_b("claim_draw", cfg.claim_draw);
   get_f("fpu_reduction", cfg.fpu_reduction);
   return cfg;
@@ -239,6 +241,24 @@ class PyMctsSession {
     }
   }
 
+  void apply_eval_wdl(py::array_t<float, py::array::c_style | py::array::forcecast> logits,
+                      py::array_t<float, py::array::c_style | py::array::forcecast> wdl) {
+    if (logits.ndim() != 2 || logits.shape(1) != immortalite::POLICY_SIZE) {
+      throw std::invalid_argument("logits must have shape (N, 4672)");
+    }
+    if (wdl.ndim() != 2 || wdl.shape(0) != logits.shape(0) || wdl.shape(1) != 3) {
+      throw std::invalid_argument("wdl must have shape (N, 3)");
+    }
+    int n = static_cast<int>(logits.shape(0));
+    if (n < 1) return;
+    const float* lptr = logits.data();
+    const float* wptr = wdl.data();
+    {
+      py::gil_scoped_release release;
+      session_->apply_eval_wdl(lptr, wptr, n);
+    }
+  }
+
   void apply_eval_legal(py::array_t<float, py::array::c_style | py::array::forcecast> legal_logits,
                         float value) {
     if (legal_logits.ndim() != 1) {
@@ -252,6 +272,20 @@ class PyMctsSession {
     }
   }
 
+  void apply_eval_legal_wdl(
+      py::array_t<float, py::array::c_style | py::array::forcecast> legal_logits,
+      float w, float d, float l) {
+    if (legal_logits.ndim() != 1) {
+      throw std::invalid_argument("legal_logits must be a one-dimensional float32 array");
+    }
+    const float* ptr = legal_logits.data();
+    const int cnt = static_cast<int>(legal_logits.shape(0));
+    {
+      py::gil_scoped_release release;
+      session_->apply_eval_legal_wdl(ptr, cnt, w, d, l);
+    }
+  }
+
   py::dict result() const {
     const auto& r = session_->result();
     py::dict d;
@@ -262,6 +296,18 @@ class PyMctsSession {
     d["priors"] = to_numpy(r.priors);
     d["clean_priors"] = to_numpy(r.clean_priors);
     d["root_value"] = r.root_value;
+    py::array_t<float> root_wdl(3);
+    std::memcpy(root_wdl.mutable_data(), r.root_wdl.data(), 3 * sizeof(float));
+    d["root_wdl"] = root_wdl;
+    py::array_t<float> searched_root_wdl(3);
+    std::memcpy(searched_root_wdl.mutable_data(), r.searched_root_wdl.data(), 3 * sizeof(float));
+    d["searched_root_wdl"] = searched_root_wdl;
+    const py::ssize_t n_moves = static_cast<py::ssize_t>(r.moves_uci.size());
+    py::array_t<double> child_wdl(py::array::ShapeContainer{n_moves, static_cast<py::ssize_t>(3)});
+    if (!r.child_wdl.empty()) {
+      std::memcpy(child_wdl.mutable_data(), r.child_wdl.data(), r.child_wdl.size() * sizeof(double));
+    }
+    d["child_wdl"] = child_wdl;
     d["improved_policy"] = to_numpy(r.improved_policy(session_->config()));
     d["tree"] = tree_to_list(session_->export_tree(32));
     return d;
@@ -394,6 +440,23 @@ class PyGameActorBatch {
     }
   }
 
+  void apply_eval_wdl(py::array_t<int, py::array::c_style | py::array::forcecast> ids,
+                      py::array_t<float, py::array::c_style | py::array::forcecast> logits,
+                      py::array_t<float, py::array::c_style | py::array::forcecast> wdl) {
+    if (ids.ndim() != 1 || logits.ndim() != 2 || logits.shape(1) != immortalite::POLICY_SIZE ||
+        wdl.ndim() != 2 || wdl.shape(1) != 3 ||
+        ids.shape(0) != logits.shape(0) || ids.shape(0) != wdl.shape(0))
+      throw std::invalid_argument("invalid wdl eval batch shapes");
+    std::vector<int> actor_ids(ids.data(), ids.data() + ids.shape(0));
+    const float* lptr = logits.data();
+    const float* wptr = wdl.data();
+    const int n = static_cast<int>(ids.shape(0));
+    {
+      py::gil_scoped_release release;
+      batch_.apply_eval_wdl(actor_ids, lptr, wptr, n);
+    }
+  }
+
   void apply_eval_legal(py::array_t<int, py::array::c_style | py::array::forcecast> ids,
                         py::array_t<float, py::array::c_style | py::array::forcecast> logits,
                         py::array_t<int, py::array::c_style | py::array::forcecast> offsets,
@@ -416,6 +479,29 @@ class PyGameActorBatch {
     }
   }
 
+  void apply_eval_legal_wdl(py::array_t<int, py::array::c_style | py::array::forcecast> ids,
+                            py::array_t<float, py::array::c_style | py::array::forcecast> logits,
+                            py::array_t<int, py::array::c_style | py::array::forcecast> offsets,
+                            py::array_t<float, py::array::c_style | py::array::forcecast> wdl) {
+    if (ids.ndim() != 1 || logits.ndim() != 1 || offsets.ndim() != 1 ||
+        wdl.ndim() != 2 || wdl.shape(1) != 3 ||
+        offsets.shape(0) != ids.shape(0) + 1 || wdl.shape(0) != ids.shape(0))
+      throw std::invalid_argument("invalid legal wdl eval batch shapes");
+    if (offsets.data()[0] != 0 ||
+        offsets.data()[offsets.shape(0) - 1] != static_cast<int>(logits.shape(0))) {
+      throw std::invalid_argument("legal offsets must span legal logits");
+    }
+    std::vector<int> actor_ids(ids.data(), ids.data() + ids.shape(0));
+    const float* lptr = logits.data();
+    const int* optr = offsets.data();
+    const float* wptr = wdl.data();
+    const int n = static_cast<int>(ids.shape(0));
+    {
+      py::gil_scoped_release release;
+      batch_.apply_eval_legal_wdl(actor_ids, lptr, optr, wptr, n);
+    }
+  }
+
   py::dict take_completed() {
     const auto games = batch_.take_completed();
     size_t sample_count = 0;
@@ -430,6 +516,10 @@ class PyGameActorBatch {
     py::array_t<int> players(static_cast<py::ssize_t>(sample_count));
     py::array_t<float> values(static_cast<py::ssize_t>(sample_count));
     py::array_t<float> root_q(static_cast<py::ssize_t>(sample_count));
+    py::array_t<float> wdl(py::array::ShapeContainer{
+        static_cast<py::ssize_t>(sample_count), static_cast<py::ssize_t>(3)});
+    py::array_t<float> root_wdl(py::array::ShapeContainer{
+        static_cast<py::ssize_t>(sample_count), static_cast<py::ssize_t>(3)});
     py::array_t<float> policy_surprise(static_cast<py::ssize_t>(sample_count));
     py::list metadata;
     size_t row = 0;
@@ -448,6 +538,8 @@ class PyGameActorBatch {
         players.mutable_data()[row] = static_cast<int>(sample.player);
         values.mutable_data()[row] = sample.value;
         root_q.mutable_data()[row] = sample.root_q;
+        std::memcpy(wdl.mutable_data(row, 0), sample.wdl.data(), 3 * sizeof(float));
+        std::memcpy(root_wdl.mutable_data(row, 0), sample.root_wdl.data(), 3 * sizeof(float));
         policy_surprise.mutable_data()[row] = sample.policy_surprise;
         ++row;
       }
@@ -455,6 +547,7 @@ class PyGameActorBatch {
     py::dict out;
     out["planes"] = planes; out["policies"] = policies; out["players"] = players;
     out["values"] = values; out["root_q"] = root_q;
+    out["wdl"] = wdl; out["root_wdl"] = root_wdl;
     out["policy_surprise"] = policy_surprise; out["games"] = metadata;
     return out;
   }
@@ -476,6 +569,7 @@ class PyGameActorBatch {
     get_b("add_noise", cfg.add_noise);
     get_i("fast_sims", cfg.fast_sims); get_f("full_search_prob", cfg.full_search_prob);
     get_b("reuse_tree", cfg.reuse_tree);
+    get_b("sample_from_visits", cfg.sample_from_visits);
     return cfg;
   }
 
@@ -518,8 +612,11 @@ PYBIND11_MODULE(_native, m) {
            py::arg("out"), py::arg("row"))
       .def("pending_legal_indices", &PyMctsSession::pending_legal_indices)
       .def("apply_eval", &PyMctsSession::apply_eval, py::arg("logits"), py::arg("values"))
+      .def("apply_eval_wdl", &PyMctsSession::apply_eval_wdl, py::arg("logits"), py::arg("wdl"))
       .def("apply_eval_legal", &PyMctsSession::apply_eval_legal,
            py::arg("legal_logits"), py::arg("value"))
+      .def("apply_eval_legal_wdl", &PyMctsSession::apply_eval_legal_wdl,
+           py::arg("legal_logits"), py::arg("w"), py::arg("d"), py::arg("l"))
       .def("result", &PyMctsSession::result);
 
   py::class_<PyGameActorBatch>(m, "GameActorBatch")
@@ -534,6 +631,8 @@ PYBIND11_MODULE(_native, m) {
       .def("pending_net_ids", &PyGameActorBatch::pending_net_ids)
       .def("pending_legal_csr", &PyGameActorBatch::pending_legal_csr)
       .def("apply_eval", &PyGameActorBatch::apply_eval)
+      .def("apply_eval_wdl", &PyGameActorBatch::apply_eval_wdl)
       .def("apply_eval_legal", &PyGameActorBatch::apply_eval_legal)
+      .def("apply_eval_legal_wdl", &PyGameActorBatch::apply_eval_legal_wdl)
       .def("take_completed", &PyGameActorBatch::take_completed);
 }

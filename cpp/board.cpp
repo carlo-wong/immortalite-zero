@@ -735,4 +735,48 @@ Outcome Position::outcome(bool claim_draw) const {
   return o;
 }
 
+Outcome Position::mcts_outcome(bool claim_draw, bool in_search_tree) const {
+  Outcome o;
+  Move buf[256];
+  int raw_n = generate_legal_moves(*this, buf, 256);
+  bool check = in_check();
+
+  // Checkmate/stalemate always takes precedence over 50-move / repetition draws.
+  if (raw_n == 0) {
+    if (check) {
+      o.termination = Termination::Checkmate;
+      o.winner = static_cast<int>(~side_);
+    } else {
+      o.termination = Termination::Stalemate;
+    }
+    return o;
+  }
+
+  if (has_insufficient_material()) {
+    o.termination = Termination::InsufficientMaterial;
+    return o;
+  }
+
+  if (halfmove_ >= 150) {
+    o.termination = Termination::SeventyfiveMoves;
+    return o;
+  }
+  if (is_repetition(5)) {
+    o.termination = Termination::FivefoldRepetition;
+    return o;
+  }
+
+  if (claim_draw) {
+    if (halfmove_ >= 100) {
+      o.termination = Termination::FiftyMoves;
+      return o;
+    }
+    if (in_search_tree ? is_repetition(2) : is_repetition(3)) {
+      o.termination = Termination::ThreefoldRepetition;
+      return o;
+    }
+  }
+  return o;
+}
+
 }  // namespace immortalite

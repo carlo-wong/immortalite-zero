@@ -39,6 +39,7 @@ class InferenceRequest:
     count: int
     legal: bool = False
     legal_count: int = 0
+    wdl: bool = False
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,7 @@ class InferenceResponse:
     count: int
     error: str | None = None
     legal: bool = False
+    wdl: bool = False
 
 
 @dataclass(frozen=True)
@@ -81,12 +83,14 @@ class SharedInferenceArena:
                     "planes": (cap, NUM_INPUT_PLANES, 8, 8),
                     "policy": (cap, POLICY_SIZE),
                     "values": (cap,),
+                    "wdl": (cap, 3),
                     "legal_indices": (cap * POLICY_SIZE,),
                     "legal_logits": (cap * POLICY_SIZE,),
                     "legal_offsets": (cap + 1,),
                 }
                 dtypes = {
                     "planes": np.float32, "policy": np.float32, "values": np.float32,
+                    "wdl": np.float32,
                     "legal_indices": np.int32, "legal_logits": np.float32,
                     "legal_offsets": np.int32,
                 }
@@ -165,6 +169,7 @@ class RemoteEvaluator:
     def __init__(
         self, arena: SharedInferenceArena, worker_id: int, requests: Any,
         responses: Any, settings: InferenceSettings, run_id: int,
+        *, has_wdl: bool = False,
     ) -> None:
         self._arena = arena
         self._worker_id = worker_id
@@ -172,13 +177,22 @@ class RemoteEvaluator:
         self._responses = responses
         self._settings = settings
         self._run_id = run_id
+        self._has_wdl = bool(has_wdl)
         self._next_request_id = 0
         self._lock = threading.Lock()
         self._pending: dict[int, InferenceResponse] = {}
 
+    @property
+    def has_wdl(self) -> bool:
+        return self._has_wdl
+
     def evaluate_planes(self, planes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         planes = np.asarray(planes, dtype=np.float32)
-        return self._submit(planes, None, None)
+        return self._submit(planes, None, None, wdl=False)
+
+    def evaluate_planes_wdl(self, planes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        planes = np.asarray(planes, dtype=np.float32)
+        return self._submit(planes, None, None, wdl=True)
 
     def evaluate_legal(
         self, planes: np.ndarray, legal_indices: np.ndarray, legal_offsets: np.ndarray,
@@ -186,10 +200,19 @@ class RemoteEvaluator:
         planes = np.asarray(planes, dtype=np.float32)
         indices = np.asarray(legal_indices, dtype=np.int32)
         offsets = np.asarray(legal_offsets, dtype=np.int32)
-        return self._submit(planes, indices, offsets)
+        return self._submit(planes, indices, offsets, wdl=False)
+
+    def evaluate_legal_wdl(
+        self, planes: np.ndarray, legal_indices: np.ndarray, legal_offsets: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        planes = np.asarray(planes, dtype=np.float32)
+        indices = np.asarray(legal_indices, dtype=np.int32)
+        offsets = np.asarray(legal_offsets, dtype=np.int32)
+        return self._submit(planes, indices, offsets, wdl=True)
 
     def _submit(
         self, planes: np.ndarray, legal_indices: np.ndarray | None, legal_offsets: np.ndarray | None,
+        *, wdl: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         if planes.ndim != 4 or planes.shape[1:] != (NUM_INPUT_PLANES, 8, 8):
             raise ValueError(f"planes must have shape (N, {NUM_INPUT_PLANES}, 8, 8)")
@@ -215,16 +238,16 @@ class RemoteEvaluator:
             request_id = self._next_request_id
             self._next_request_id += 1
             request = InferenceRequest(
-                self._run_id, self._worker_id, request_id, n, legal, legal_count,
+                self._run_id, self._worker_id, request_id, n, legal, legal_count, wdl,
             )
             self._requests.put(request)
             response = self._wait(request_id)
             if response.error is not None:
                 raise RuntimeError(response.error)
-            values = slot["values"][:n].copy()
+            out_val = slot["wdl"][:n].copy() if response.wdl else slot["values"][:n].copy()
             if response.legal:
-                return slot["legal_logits"][:legal_count].copy(), values
-            return slot["policy"][:n].copy(), values
+                return slot["legal_logits"][:legal_count].copy(), out_val
+            return slot["policy"][:n].copy(), out_val
 
     def _wait(self, request_id: int) -> InferenceResponse:
         deadline = time.monotonic() + self._settings.response_timeout_s
@@ -348,6 +371,7 @@ class CentralInferenceBroker:
         selected: list[InferenceRequest] = []
         total = 0
         legal: bool | None = None
+        wdl: bool | None = None
         worker_count = len(self.responses)
         while total < self.settings.max_batch_size:
             found = False
@@ -359,12 +383,15 @@ class CentralInferenceBroker:
                 request = pending[0]
                 if legal is not None and request.legal != legal:
                     continue
+                if wdl is not None and request.wdl != wdl:
+                    continue
                 if request.count + total > self.settings.max_batch_size and selected:
                     continue
                 pending.pop(0)
                 selected.append(request)
                 total += request.count
                 legal = request.legal
+                wdl = request.wdl
                 self._next_worker = (worker_id + 1) % worker_count
                 found = True
                 break
@@ -372,8 +399,36 @@ class CentralInferenceBroker:
                 break
         return selected
 
+    def _eval_batch(
+        self,
+        planes: np.ndarray,
+        legal: bool,
+        wdl: bool,
+        indices: np.ndarray | None = None,
+        offsets: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if wdl:
+            if legal:
+                fn = getattr(self.evaluator, "evaluate_legal_wdl", None)
+                if callable(fn):
+                    return fn(planes, indices, offsets)
+                logits, values = self.evaluator.evaluate_legal(planes, indices, offsets)
+            else:
+                fn = getattr(self.evaluator, "evaluate_planes_wdl", None)
+                if callable(fn):
+                    return fn(planes)
+                logits, values = self.evaluator.evaluate_planes(planes)
+            v = np.clip(np.asarray(values, dtype=np.float32), -1.0, 1.0)
+            w = 0.5 * (1.0 + v)
+            out_wdl = np.stack((w, np.zeros_like(w), 1.0 - w), axis=-1).astype(np.float32, copy=False)
+            return logits, out_wdl
+        if legal:
+            return self.evaluator.evaluate_legal(planes, indices, offsets)
+        return self.evaluator.evaluate_planes(planes)
+
     def _execute(self, requests: list[InferenceRequest]) -> None:
         legal = all(req.legal for req in requests)
+        wdl = all(req.wdl for req in requests)
         if len(requests) == 1:
             req = requests[0]
             slot = self.arena.worker(req.worker_id)
@@ -381,16 +436,19 @@ class CentralInferenceBroker:
             if legal:
                 indices = slot["legal_indices"][:req.legal_count]
                 offsets = slot["legal_offsets"][:req.count + 1]
-                logits, values = self.evaluator.evaluate_legal(planes, indices, offsets)
+                logits, out_val = self._eval_batch(planes, True, wdl, indices, offsets)
             else:
-                logits, values = self.evaluator.evaluate_planes(planes)
-            slot["values"][:req.count] = values
+                logits, out_val = self._eval_batch(planes, False, wdl)
+            if wdl:
+                slot["wdl"][:req.count] = out_val
+            else:
+                slot["values"][:req.count] = out_val
             if legal:
                 slot["legal_logits"][:req.legal_count] = logits
             else:
                 slot["policy"][:req.count] = logits
             self.responses[req.worker_id].put(
-                InferenceResponse(req.run_id, req.request_id, req.count, legal=legal)
+                InferenceResponse(req.run_id, req.request_id, req.count, legal=legal, wdl=wdl)
             )
             return
 
@@ -410,14 +468,17 @@ class CentralInferenceBroker:
                 cursor += req.count
                 index_cursor += req.legal_count
             indices = np.concatenate(index_parts) if index_parts else np.empty(0, dtype=np.int32)
-            logits, values = self.evaluator.evaluate_legal(planes, indices, offsets)
+            logits, out_val = self._eval_batch(planes, True, wdl, indices, offsets)
         else:
-            logits, values = self.evaluator.evaluate_planes(planes)
+            logits, out_val = self._eval_batch(planes, False, wdl)
         row = 0
         legal_row = 0
         for req in requests:
             slot = self.arena.worker(req.worker_id)
-            slot["values"][:req.count] = values[row:row + req.count]
+            if wdl:
+                slot["wdl"][:req.count] = out_val[row:row + req.count]
+            else:
+                slot["values"][:req.count] = out_val[row:row + req.count]
             if legal:
                 slot["legal_logits"][:req.legal_count] = logits[legal_row:legal_row + req.legal_count]
                 legal_row += req.legal_count
@@ -425,5 +486,5 @@ class CentralInferenceBroker:
                 slot["policy"][:req.count] = logits[row:row + req.count]
             row += req.count
             self.responses[req.worker_id].put(
-                InferenceResponse(req.run_id, req.request_id, req.count, legal=legal)
+                InferenceResponse(req.run_id, req.request_id, req.count, legal=legal, wdl=wdl)
             )

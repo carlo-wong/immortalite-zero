@@ -463,29 +463,25 @@ def test_subtree_reuse_caps_counted_visits_on_noised_full_plies() -> None:
 
 
 def test_subtree_reuse_respects_draw_contempt_guard() -> None:
-    """Subtrees containing draw terminals must not be reused when draw_contempt != 0."""
-    # After 5 plies (Nf3 Nf6 Ng1 Ng8 Nf3), Black plays g8f6; inside g8f6's subtree,
-    # White's f3g1 reaches a claimable 3-fold repetition draw terminal (via Black's f6g8).
+    """In-tree 2-fold repetition stops search early; WDL storage keeps reuse safe."""
+    # After 5 plies (Nf3 Nf6 Ng1 Ng8 Nf3), Black's g8f6 is the 2nd occurrence of
+    # the ply-2 position -> in-search 2-fold draw terminal (not expanded inside tree).
     rep_prefix = ["g1f3", "g8f6", "f3g1", "f6g8", "g1f3"]
     b = chess.Board()
     for u in rep_prefix:
         b.push_uci(u)
     idx_g8f6 = move_to_index(chess.Move.from_uci("g8f6"), b)
-    b.push_uci("g8f6")
-    idx_f3g1 = move_to_index(chess.Move.from_uci("f3g1"), b)
-    idx_a2a3 = move_to_index(chess.Move.from_uci("a2a3"), b)
+    idx_a7a6 = move_to_index(chess.Move.from_uci("a7a6"), b)
 
-    def _run(draw_contempt: float, reuse_tree: bool) -> int:
+    def _run(prefix: list[str], top_idx: int, draw_contempt: float, reuse_tree: bool) -> int:
         ev = _CountingEvaluator(value=0.0)
         ev.logits[:] = -10.0
-        ev.logits[idx_g8f6] = 10.0
-        ev.logits[idx_f3g1] = 8.0   # visited as claimable 3-fold draw terminal inside g8f6
-        ev.logits[idx_a2a3] = 8.5   # keeps game going after g8f6 so ply 2 searches
+        ev.logits[top_idx] = 10.0
         batch = _native.GameActorBatch(
             1,
             {
                 "simulations": 16,
-                "max_game_moves": len(rep_prefix) + 2,
+                "max_game_moves": len(prefix) + 2,
                 "claim_draw": True,
                 "draw_contempt": draw_contempt,
                 "tb_max_pieces": 0,
@@ -500,7 +496,7 @@ def test_subtree_reuse_respects_draw_contempt_guard() -> None:
                 "claim_draw": True,
             },
             42,
-            [rep_prefix],
+            [prefix],
         )
         out = np.empty((1, 20, 8, 8), dtype=np.float32)
         while True:
@@ -513,10 +509,11 @@ def test_subtree_reuse_respects_draw_contempt_guard() -> None:
                 break
         return ev.eval_positions
 
-    # With draw_contempt != 0, g8f6 subtree contains draw terminal f3g1 -> reuse skipped.
-    assert _run(1.0 / 3.0, True) == _run(1.0 / 3.0, False)
-    # With draw_contempt == 0, draw values are 0.0 (sign-invariant) -> reuse succeeds.
-    assert _run(0.0, True) < _run(0.0, False)
+    # g8f6 is an immediate in-tree 2-fold draw terminal, so it is not expanded (no subtree to reuse).
+    assert _run(rep_prefix, idx_g8f6, 1.0 / 3.0, True) == _run(rep_prefix, idx_g8f6, 1.0 / 3.0, False)
+    # Non-repeating move a7a6 expands normally; WDL node storage is turn-pure so reuse works under contempt=0 and contempt=1/3.
+    assert _run(rep_prefix, idx_a7a6, 0.0, True) < _run(rep_prefix, idx_a7a6, 0.0, False)
+    assert _run(rep_prefix, idx_a7a6, 1.0 / 3.0, True) < _run(rep_prefix, idx_a7a6, 1.0 / 3.0, False)
 
 
 def test_dual_net_match_never_reuses_tree_between_opponents() -> None:

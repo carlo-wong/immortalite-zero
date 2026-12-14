@@ -84,6 +84,12 @@ class Position {
   // Matches python-chess Board.outcome(claim_draw=...).
   Outcome outcome(bool claim_draw) const;
 
+  // MCTS/live-game outcome without 1-move look-ahead on optional draw claims:
+  // checks checkmate/stalemate first, then insufficient/75-move/5-fold, then
+  // (when claim_draw) 50-move (>=100) and repetition (>=2 inside search tree,
+  // >=3 at root/game level).
+  Outcome mcts_outcome(bool claim_draw, bool in_search_tree) const;
+
   // Key matching python-chess _transposition_key components (Zobrist).
   std::uint64_t transposition_key() const { return key_; }
 

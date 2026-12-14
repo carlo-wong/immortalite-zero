@@ -160,24 +160,48 @@ class Analyzer:
         total_visits = float(result.visits.sum())
 
         lines: list[Line] = []
+        child_wdl = result.child_wdl
         for rank in order[:multipv]:
             move = result.moves[rank]
-            q = float(result.q_values[rank])
+            if child_wdl is not None and len(child_wdl) > rank:
+                w, d, l = float(child_wdl[rank, 0]), float(child_wdl[rank, 1]), float(child_wdl[rank, 2])
+                q_display = w - l
+                win_prob = w + 0.5 * d
+            else:
+                q_display = float(result.q_values[rank])
+                win_prob = (q_display + 1.0) / 2.0
             n = int(result.visits[rank])
             visit_pct = (n / total_visits * 100.0) if total_visits > 0 else 0.0
             pv = self._pv_for_move(board, result, move, max_len=pv_len)
             lines.append(Line(
-                move.uci(), value_to_cp(q), (q + 1) / 2,
+                move.uci(), value_to_cp(q_display), win_prob,
                 [m.uci() for m in pv], n, visit_pct,
             ))
 
-        best_q = float(result.q_values[order[0]]) if len(order) else float(result.root_value)
+        if len(order) and child_wdl is not None and len(child_wdl) > order[0]:
+            bw, bd, bl = (
+                float(child_wdl[order[0], 0]),
+                float(child_wdl[order[0], 1]),
+                float(child_wdl[order[0], 2]),
+            )
+            best_q = bw - bl
+            best_wp = bw + 0.5 * bd
+        elif len(order):
+            best_q = float(result.q_values[order[0]])
+            best_wp = (best_q + 1.0) / 2.0
+        elif result.root_wdl is not None:
+            rw, rd, rl = float(result.root_wdl[0]), float(result.root_wdl[1]), float(result.root_wdl[2])
+            best_q = rw - rl
+            best_wp = rw + 0.5 * rd
+        else:
+            best_q = float(result.root_value)
+            best_wp = (best_q + 1.0) / 2.0
         best_move = result.best_move()
 
         return Analysis(
             fen=board.fen(),
             eval_cp=value_to_cp(best_q),
-            win_prob=(best_q + 1) / 2,
+            win_prob=best_wp,
             best_move=best_move.uci(),
             lines=[asdict(line) for line in lines],
         )

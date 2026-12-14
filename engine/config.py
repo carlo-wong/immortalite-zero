@@ -36,6 +36,12 @@ class MCTSConfig:
     # Search contempt during self-play/analysis: draw terminals penalized in search.
     # Gates override this to 0 for normal W/D/L strength metrics.
     draw_contempt: float = 1 / 3
+    # false = root-relative contempt (root hates draws -c*D, opponent seeks +c*D).
+    # true  = exact Football 3-1-0 MaxN (both players maximize W - L - c*D).
+    football_contempt: bool = False
+    # Root prior softmax temperature for self-play exploration (>1 softens PUCT priors;
+    # clean_priors stay untempered; ignored when add_noise == False).
+    root_policy_temp: float = 1.0
     # claim_draw=True catches threefold/50-move draws inside search, but is
     # a bit more expensive than plain terminal checks.
     claim_draw: bool = True
@@ -82,6 +88,7 @@ class TrainConfig:
     #   "outcome" — classic AZ: terminal z (±1 / -draw_penalty) for every ply
     #   "root_q"  — per-ply MCTS searched_root_q (side-to-move POV)
     #   "q_z"     — soft blend: value_q_ratio·root_q + (1-value_q_ratio)·z
+    #   "wdl_q_z" — soft WDL blend: value_q_ratio·root_wdl + (1-value_q_ratio)·z_wdl
     value_target: str = "outcome"
     # Weight on root_q when value_target="q_z" (1 = pure Q, 0 = pure Z).
     value_q_ratio: float = 0.5
@@ -100,6 +107,7 @@ class TrainConfig:
     # Early-ply move-selection temperature (sampling only; stored targets stay untempered).
     move_temperature: float = 1.0       # 1.0 = no tempering
     move_temperature_plies: int = 0     # 0 = disabled; apply T while move_count < this
+    exploration_moves: int = 20         # sample moves while move_count < this, then argmax
     # Self-play only: force the first N plies with uniform-random legal moves
     # (zero human knowledge). Prefix plies write no training samples; MCTS starts
     # after the prefix. Probability preserves start-position training mass;
@@ -118,6 +126,9 @@ class TrainConfig:
     # Reuse the chosen child's MCTS subtree across consecutive self-play plies
     # (native GameActorBatch only; dual-net gates always keep this disabled).
     reuse_tree: bool = False
+    # Blunder-free opening exploration: sample moves strictly from visit counts
+    # (0-visit moves get exact 0.0 probability) instead of improved_policy.
+    sample_from_visits: bool = False
 
 
 @dataclass
