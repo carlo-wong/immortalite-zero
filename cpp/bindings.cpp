@@ -424,6 +424,18 @@ class PyGameActorBatch {
     return py::make_tuple(indices, offsets);
   }
 
+  py::tuple pending_legal_linear_csr() const {
+    const auto csr = batch_.pending_legal_linear_csr();
+    py::array_t<std::int64_t> linear_indices(static_cast<py::ssize_t>(csr.linear_indices.size()));
+    py::array_t<int> offsets(static_cast<py::ssize_t>(csr.offsets.size()));
+    if (!csr.linear_indices.empty()) {
+      std::memcpy(linear_indices.mutable_data(), csr.linear_indices.data(),
+                  csr.linear_indices.size() * sizeof(std::int64_t));
+    }
+    std::memcpy(offsets.mutable_data(), csr.offsets.data(), csr.offsets.size() * sizeof(int));
+    return py::make_tuple(linear_indices, offsets);
+  }
+
   void apply_eval(py::array_t<int, py::array::c_style | py::array::forcecast> ids,
                   py::array_t<float, py::array::c_style | py::array::forcecast> logits,
                   py::array_t<float, py::array::c_style | py::array::forcecast> values) {
@@ -632,6 +644,7 @@ PYBIND11_MODULE(_native, m) {
            py::arg("out") = py::none())
       .def("pending_net_ids", &PyGameActorBatch::pending_net_ids)
       .def("pending_legal_csr", &PyGameActorBatch::pending_legal_csr)
+      .def("pending_legal_linear_csr", &PyGameActorBatch::pending_legal_linear_csr)
       .def("apply_eval", &PyGameActorBatch::apply_eval)
       .def("apply_eval_wdl", &PyGameActorBatch::apply_eval_wdl)
       .def("apply_eval_legal", &PyGameActorBatch::apply_eval_legal)

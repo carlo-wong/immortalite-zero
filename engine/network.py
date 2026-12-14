@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import time
 
 import chess
@@ -301,9 +302,7 @@ class FusedChessNet(nn.Module):
                 raw.value_support.detach().to(device=self.value_support.device, dtype=torch.float32)
             )
 
-    def _forward_trunk_and_heads(
-        self, x: torch.Tensor, *, include_wdl: bool = False
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    def _forward_features(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x = F.relu(self.stem_conv(x), inplace=True)
         x = self.tower(x)
         if self.policy_head == "conv":
@@ -320,6 +319,12 @@ class FusedChessNet(nn.Module):
         if self.value_head == "gap":
             v = torch.cat((v, x.mean(dim=(2, 3), dtype=torch.float32).to(v.dtype)), dim=1)
         v = F.relu(self.value_fc1(v), inplace=True)
+        return p, v
+
+    def _forward_trunk_and_heads(
+        self, x: torch.Tensor, *, include_wdl: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        p, v = self._forward_features(x)
         value_logits = self.value_fc2(v)
         wdl_logits = self.wdl_fc(v) if (include_wdl and self.wdl_fc is not None) else None
         return p, value_logits, wdl_logits
@@ -332,6 +337,12 @@ class FusedChessNet(nn.Module):
         self, x: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         return self._forward_trunk_and_heads(x, include_wdl=self.wdl_head)
+
+    def forward_wdl_only(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Policy + WDL logits only, skipping the unused 51-bin scalar value head."""
+        assert self.wdl_fc is not None
+        p, v = self._forward_features(x)
+        return p, self.wdl_fc(v)
 
     def value_from_logits(self, value_logits: torch.Tensor) -> torch.Tensor:
         probs = F.softmax(value_logits.float(), dim=-1)
@@ -419,6 +430,8 @@ class CudaBatchExecutor:
 
     def invalidate_graphs(self) -> None:
         """Discard captured graphs after model weights or architecture change."""
+        if self._cuda:
+            self._compute_stream.synchronize()
         self._graphs.clear()
         self._graph_weight_versions.clear()
         self._unavailable_buckets.clear()
@@ -459,6 +472,8 @@ class CudaBatchExecutor:
         static_input = torch.zeros(
             (bucket, NUM_INPUT_PLANES, 8, 8), dtype=torch.float32, device=self.device
         )
+        # Ensure _compute_stream observes default-stream static_input init & weight sync.
+        self._compute_stream.wait_stream(torch.cuda.current_stream(self.device))
         # Warm up allocations outside capture so the graph only contains inference.
         if self._fused_net is not None:
             with torch.cuda.stream(self._compute_stream):
@@ -557,20 +572,32 @@ class CudaBatchExecutor:
         static_input = torch.zeros(
             (bucket, NUM_INPUT_PLANES, 8, 8), dtype=torch.float32, device=self.device
         )
+        # Ensure _compute_stream observes default-stream static_input init & weight sync.
+        self._compute_stream.wait_stream(torch.cuda.current_stream(self.device))
         use_wdl_head = bool(getattr(self._raw_net, "wdl_head", False))
         if self._fused_net is not None:
+            wdl_only = use_wdl_head and self._fused_net.wdl_fc is not None
             with torch.cuda.stream(self._compute_stream):
                 x = static_input.to(dtype=torch.float16, memory_format=torch.channels_last)
-                self._fused_net.forward_with_wdl(x)
+                if wdl_only:
+                    self._fused_net.forward_wdl_only(x)
+                else:
+                    self._fused_net.forward_with_wdl(x)
             torch.cuda.current_stream(self.device).wait_stream(self._compute_stream)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=self._compute_stream):
                 x = static_input.to(dtype=torch.float16, memory_format=torch.channels_last)
-                logits, value_logits, wdl_logits = self._fused_net.forward_with_wdl(x)
-                if use_wdl_head and wdl_logits is not None:
+                if wdl_only:
+                    logits, wdl_logits = self._fused_net.forward_wdl_only(x)
                     wdl = self._fused_net.wdl_from_logits(wdl_logits)
                 else:
-                    wdl = ChessNet.scalar_to_wdl(self._fused_net.value_from_logits(value_logits))
+                    logits, value_logits, wdl_logits = self._fused_net.forward_with_wdl(x)
+                    if use_wdl_head and wdl_logits is not None:
+                        wdl = self._fused_net.wdl_from_logits(wdl_logits)
+                    else:
+                        wdl = ChessNet.scalar_to_wdl(
+                            self._fused_net.value_from_logits(value_logits)
+                        )
             return graph, static_input, logits, wdl
         with torch.cuda.stream(self._compute_stream):
             with torch.autocast(device_type="cuda", dtype=torch.float16):
@@ -596,6 +623,9 @@ class CudaBatchExecutor:
         if self._fused_net is not None:
             self._sync_fused_if_needed()
             x = x.to(dtype=torch.float16, memory_format=torch.channels_last)
+            if use_wdl_head and self._fused_net.wdl_fc is not None:
+                logits, wdl_logits = self._fused_net.forward_wdl_only(x)
+                return logits, self._fused_net.wdl_from_logits(wdl_logits)
             logits, value_logits, wdl_logits = self._fused_net.forward_with_wdl(x)
             if use_wdl_head and wdl_logits is not None:
                 return logits, self._fused_net.wdl_from_logits(wdl_logits)
@@ -661,6 +691,95 @@ class CudaBatchExecutor:
             self._fallback_count += 1
             return self._eager_wdl(planes)
 
+    @torch.inference_mode()
+    def forward_async_on_stream(
+        self,
+        planes: np.ndarray,
+        lane: int,
+        *,
+        wdl: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Enqueue H2D + CUDA graph replay onto ``_compute_stream`` without synchronizing.
+
+        Caller MUST immediately consume the returned ``(logits[:n], out_val[:n])`` on
+        ``self._compute_stream`` before any subsequent replay can overwrite the graph's
+        static output buffers. Returns ``None`` if CUDA graphs are unavailable for ``n``
+        so the caller can fall back to eager execution.
+        """
+        if lane not in (0, 1):
+            raise ValueError(f"lane must be 0 or 1, got {lane}")
+        if not self._cuda or self.graph_mode == "off":
+            return None
+        n = int(planes.shape[0])
+        bucket = self._bucket_for(n)
+        unavailable = self._wdl_unavailable_buckets if wdl else self._unavailable_buckets
+        if bucket is None or bucket in unavailable:
+            return None
+
+        self._ensure_lanes(bucket)
+        host = self._host_lanes[bucket][lane]
+        h2d_done = self._h2d_done[lane]
+        h2d_done.synchronize()
+        host[:n].copy_(torch.from_numpy(planes))
+        if n < bucket:
+            host[n:].zero_()
+
+        graphs = self._wdl_graphs if wdl else self._graphs
+        graph_versions = (
+            self._wdl_graph_weight_versions if wdl else self._graph_weight_versions
+        )
+        try:
+            captured = graphs.get(bucket)
+            versions = self._weight_versions()
+            fused_stale = (
+                self._fused_net is not None and self._fused_versions != versions
+            )
+            graph_stale = (
+                captured is not None and graph_versions.get(bucket) != versions
+            )
+            if fused_stale or graph_stale or captured is None:
+                # Drain any in-flight async replay before mutating fused weights,
+                # invalidating graphs, or capturing a new bucket graph.
+                self._compute_stream.synchronize()
+                if graph_stale:
+                    self.invalidate_graphs()
+                    captured = None
+                versions = self._sync_fused_if_needed(versions)
+                # Ensure _compute_stream observes weight copies made on the default stream.
+                self._compute_stream.wait_stream(torch.cuda.current_stream(self.device))
+                if captured is None:
+                    captured = (
+                        self._capture_bucket_wdl(bucket)
+                        if wdl
+                        else self._capture_bucket(bucket)
+                    )
+                    graphs[bucket] = captured
+                    graph_versions[bucket] = versions
+            graph, static_input, logits, out_val = captured
+            with torch.cuda.stream(self._compute_stream):
+                static_input.copy_(host, non_blocking=True)
+                h2d_done.record(self._compute_stream)
+                graph.replay()
+            return logits[:n], out_val[:n]
+        except (RuntimeError, torch.cuda.OutOfMemoryError):
+            graphs.pop(bucket, None)
+            unavailable.add(bucket)
+            self._fallback_count += 1
+            return None
+
+
+@dataclass
+class _PendingLegalEval:
+    """Handle for an in-flight (or eagerly completed) legal-move evaluation."""
+
+    n: int
+    n_legal: int
+    wdl: bool
+    lane: int | None = None
+    sync_result: tuple[np.ndarray, np.ndarray] | None = None
+    started: float = 0.0
+    consumed: bool = False
+
 
 class NetEvaluator:
     """Wraps a ChessNet for single-position inference used by MCTS."""
@@ -688,10 +807,30 @@ class NetEvaluator:
         self._gather_dev: torch.Tensor | None = None
         self._profile_cuda_events: tuple[torch.cuda.Event, ...] | None = None
         self._cuda_executor: CudaBatchExecutor | None = None
+        # Per-lane buffers for 2-batch CPU/GPU ping-pong async legal evaluation.
+        self._async_gather_host: list[torch.Tensor | None] = [None, None]
+        self._async_gather_dev: list[torch.Tensor | None] = [None, None]
+        self._async_out_dev: list[torch.Tensor | None] = [None, None]
+        self._async_out_host: list[torch.Tensor | None] = [None, None]
+        self._async_d2h_done: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
+        self._async_lane_in_flight: list[bool] = [False, False]
+        self._async_next_lane: int = 0
 
     @property
     def has_wdl(self) -> bool:
         return bool(getattr(_unwrap_chessnet(self.net), "wdl_head", False))
+
+    @property
+    def supports_linear_legal_indices(self) -> bool:
+        return True
+
+    @property
+    def supports_async_legal_eval(self) -> bool:
+        return bool(
+            self._use_cuda_autocast
+            and self.graph_mode != "off"
+            and torch.cuda.is_available()
+        )
 
     def invalidate_graphs(self) -> None:
         """Discard any captured CUDA graphs (e.g. right after training updates)."""
@@ -726,7 +865,10 @@ class NetEvaluator:
             raise ValueError("graph_buckets must be strictly increasing positive integers")
         self.graph_mode = graph_mode
         self.graph_buckets = buckets
+        if self._cuda_executor is not None:
+            self._cuda_executor.invalidate_graphs()
         self._cuda_executor = None
+        self._async_lane_in_flight = [False, False]
 
     def _ensure_batch_buffers(self, batch_size: int) -> None:
         if batch_size <= self._batch_cap and self._planes_buf is not None:
@@ -889,19 +1031,15 @@ class NetEvaluator:
             profile.add_bytes("network.value_d2h", values.nbytes)
         return policy, values
 
-    @torch.inference_mode()
-    def evaluate_legal(
-        self,
-        planes: np.ndarray,
+    @staticmethod
+    def _prepare_legal_indices(
+        n: int,
         legal_indices: np.ndarray,
         legal_offsets: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Evaluate planes and return policy logits packed in CSR legal-move order.
-
-        Gathers legal logits on-device before D2H so the full ``(N, 4672)`` policy
-        is not transferred when only legal moves are needed.
-        """
-        contiguous, n = self._validate_planes(planes)
+        *,
+        linear_indices: bool = False,
+    ) -> np.ndarray:
+        """Validate CSR legal indices and return contiguous int64 linear indices."""
         indices = np.asarray(legal_indices)
         offsets = np.asarray(legal_offsets)
         if not np.issubdtype(indices.dtype, np.integer):
@@ -914,8 +1052,81 @@ class NetEvaluator:
             raise ValueError("legal_offsets must span legal_indices")
         if np.any(offsets[1:] < offsets[:-1]):
             raise ValueError("legal_offsets must be nondecreasing")
+        if linear_indices:
+            limit = n * POLICY_SIZE
+            if len(indices) and (np.any(indices < 0) or np.any(indices >= limit)):
+                raise ValueError("legal_indices contain an out-of-range linear policy index")
+            return np.ascontiguousarray(indices, dtype=np.int64)
         if len(indices) and (np.any(indices < 0) or np.any(indices >= POLICY_SIZE)):
             raise ValueError("legal_indices contain an out-of-range policy index")
+        if n == 0 or len(indices) == 0:
+            return np.empty(0, dtype=np.int64)
+        counts = np.diff(offsets.astype(np.int64, copy=False))
+        row_ids = np.repeat(np.arange(n, dtype=np.int64), counts)
+        return np.ascontiguousarray(
+            row_ids * POLICY_SIZE + indices.astype(np.int64, copy=False), dtype=np.int64
+        )
+
+    @torch.inference_mode()
+    def _gather_legal_sync(
+        self,
+        logits: torch.Tensor,
+        out_val: torch.Tensor,
+        linear_idx: np.ndarray,
+        n: int,
+        *,
+        wdl: bool,
+        started: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        profile = self.profile
+        device = logits.device
+        n_legal = len(linear_idx)
+        if logits.is_cuda and n_legal > 0:
+            if self._gather_host is None or self._gather_host.numel() < n_legal:
+                cap = max(n_legal, 4096 if self._gather_host is None else self._gather_host.numel() * 2)
+                self._gather_host = torch.empty(cap, dtype=torch.int64, pin_memory=True)
+                self._gather_dev = torch.empty(cap, dtype=torch.int64, device=device)
+            host_view = self._gather_host[:n_legal]
+            host_view.copy_(torch.from_numpy(linear_idx))
+            assert self._gather_dev is not None
+            gather_t = self._gather_dev[:n_legal]
+            gather_t.copy_(host_view, non_blocking=True)
+        else:
+            gather_t = torch.from_numpy(linear_idx).to(device)
+        gathered_t = torch.take(logits, gather_t).float()
+        if self._use_cuda_autocast:
+            # Single D2H transfer + sync for both legal logits and values/WDL.
+            packed = torch.cat((gathered_t, out_val.reshape(-1).float())).cpu().numpy()
+            gathered = packed[:n_legal]
+            val_np = packed[n_legal:].reshape(n, 3) if wdl else packed[n_legal:]
+        else:
+            gathered = gathered_t.cpu().numpy()
+            val_np = out_val.float().cpu().numpy()
+        if profile is not None:
+            profile.add_seconds("network.legal_gather", time.perf_counter() - started)
+            profile.add_count("network.legal_gather_calls")
+            profile.add_bytes("network.legal_gather", gathered.nbytes)
+            profile.add_bytes("network.value_d2h", val_np.nbytes)
+        return gathered, val_np
+
+    @torch.inference_mode()
+    def evaluate_legal(
+        self,
+        planes: np.ndarray,
+        legal_indices: np.ndarray,
+        legal_offsets: np.ndarray,
+        *,
+        linear_indices: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Evaluate planes and return policy logits packed in CSR legal-move order.
+
+        Gathers legal logits on-device before D2H so the full ``(N, 4672)`` policy
+        is not transferred when only legal moves are needed.
+        """
+        contiguous, n = self._validate_planes(planes)
+        linear_idx = self._prepare_legal_indices(
+            n, legal_indices, legal_offsets, linear_indices=linear_indices
+        )
         if n == 0:
             return np.empty(0, dtype=np.float32), np.empty(0, dtype=np.float32)
 
@@ -925,40 +1136,8 @@ class NetEvaluator:
             profile.add_seconds("network.input_staging", time.perf_counter() - assembly_started)
 
         logits, value, _cuda_events = self._forward_policy_value(contiguous)
-
         started = time.perf_counter() if profile is not None else 0.0
-        counts = np.diff(offsets.astype(np.int64, copy=False))
-        row_ids = np.repeat(np.arange(n, dtype=np.int64), counts)
-        linear_indices = row_ids * POLICY_SIZE + indices.astype(np.int64, copy=False)
-        device = logits.device
-        n_legal = len(indices)
-        if logits.is_cuda and n_legal > 0:
-            if self._gather_host is None or self._gather_host.numel() < n_legal:
-                cap = max(n_legal, 4096 if self._gather_host is None else self._gather_host.numel() * 2)
-                self._gather_host = torch.empty(cap, dtype=torch.int64, pin_memory=True)
-                self._gather_dev = torch.empty(cap, dtype=torch.int64, device=device)
-            host_view = self._gather_host[:n_legal]
-            host_view.copy_(torch.from_numpy(np.ascontiguousarray(linear_indices)))
-            assert self._gather_dev is not None
-            gather_t = self._gather_dev[:n_legal]
-            gather_t.copy_(host_view, non_blocking=True)
-        else:
-            gather_t = torch.from_numpy(np.ascontiguousarray(linear_indices)).to(device)
-        gathered_t = torch.take(logits, gather_t).float()
-        if self._use_cuda_autocast:
-            # Single D2H transfer + sync for both legal logits and values.
-            packed = torch.cat((gathered_t, value.reshape(-1).float())).cpu().numpy()
-            gathered = packed[:n_legal]
-            values = packed[n_legal:]
-        else:
-            gathered = gathered_t.cpu().numpy()
-            values = value.float().cpu().numpy()
-        if profile is not None:
-            profile.add_seconds("network.legal_gather", time.perf_counter() - started)
-            profile.add_count("network.legal_gather_calls")
-            profile.add_bytes("network.legal_gather", gathered.nbytes)
-            profile.add_bytes("network.value_d2h", values.nbytes)
-        return gathered, values
+        return self._gather_legal_sync(logits, value, linear_idx, n, wdl=False, started=started)
 
     @torch.inference_mode()
     def _forward_policy_wdl(
@@ -1075,23 +1254,14 @@ class NetEvaluator:
         planes: np.ndarray,
         legal_indices: np.ndarray,
         legal_offsets: np.ndarray,
+        *,
+        linear_indices: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Evaluate planes and return ``(legal_logits (L,), wdl (N, 3))``."""
         contiguous, n = self._validate_planes(planes)
-        indices = np.asarray(legal_indices)
-        offsets = np.asarray(legal_offsets)
-        if not np.issubdtype(indices.dtype, np.integer):
-            raise ValueError("legal_indices must be an integer array")
-        if not np.issubdtype(offsets.dtype, np.integer):
-            raise ValueError("legal_offsets must be an integer array")
-        if offsets.shape != (n + 1,):
-            raise ValueError(f"legal_offsets must have shape ({n + 1},), got {offsets.shape}")
-        if int(offsets[0]) != 0 or int(offsets[-1]) != len(indices):
-            raise ValueError("legal_offsets must span legal_indices")
-        if np.any(offsets[1:] < offsets[:-1]):
-            raise ValueError("legal_offsets must be nondecreasing")
-        if len(indices) and (np.any(indices < 0) or np.any(indices >= POLICY_SIZE)):
-            raise ValueError("legal_indices contain an out-of-range policy index")
+        linear_idx = self._prepare_legal_indices(
+            n, legal_indices, legal_offsets, linear_indices=linear_indices
+        )
         if n == 0:
             return np.empty(0, dtype=np.float32), np.empty((0, 3), dtype=np.float32)
 
@@ -1101,36 +1271,158 @@ class NetEvaluator:
             profile.add_seconds("network.input_staging", time.perf_counter() - assembly_started)
 
         logits, wdl, _cuda_events = self._forward_policy_wdl(contiguous)
-
         started = time.perf_counter() if profile is not None else 0.0
-        counts = np.diff(offsets.astype(np.int64, copy=False))
-        row_ids = np.repeat(np.arange(n, dtype=np.int64), counts)
-        linear_indices = row_ids * POLICY_SIZE + indices.astype(np.int64, copy=False)
-        device = logits.device
-        n_legal = len(indices)
-        if logits.is_cuda and n_legal > 0:
-            if self._gather_host is None or self._gather_host.numel() < n_legal:
-                cap = max(n_legal, 4096 if self._gather_host is None else self._gather_host.numel() * 2)
-                self._gather_host = torch.empty(cap, dtype=torch.int64, pin_memory=True)
-                self._gather_dev = torch.empty(cap, dtype=torch.int64, device=device)
-            host_view = self._gather_host[:n_legal]
-            host_view.copy_(torch.from_numpy(np.ascontiguousarray(linear_indices)))
-            assert self._gather_dev is not None
-            gather_t = self._gather_dev[:n_legal]
-            gather_t.copy_(host_view, non_blocking=True)
+        return self._gather_legal_sync(logits, wdl, linear_idx, n, wdl=True, started=started)
+
+    @torch.inference_mode()
+    def submit_legal_eval(
+        self,
+        planes: np.ndarray,
+        legal_indices: np.ndarray,
+        legal_offsets: np.ndarray,
+        *,
+        wdl: bool,
+        linear_indices: bool = False,
+    ) -> _PendingLegalEval:
+        """Enqueue legal-move evaluation asynchronously on CUDA, or fall back synchronously.
+
+        Pair every call with :meth:`finish_legal_eval`. At most 2 evaluations may be
+        in flight concurrently (ping-pong lanes 0 and 1).
+        """
+        contiguous, n = self._validate_planes(planes)
+        linear_idx = self._prepare_legal_indices(
+            n, legal_indices, legal_offsets, linear_indices=linear_indices
+        )
+        n_legal = len(linear_idx)
+        if n == 0:
+            empty_val = (
+                np.empty((0, 3), dtype=np.float32)
+                if wdl
+                else np.empty(0, dtype=np.float32)
+            )
+            return _PendingLegalEval(
+                n=0,
+                n_legal=0,
+                wdl=wdl,
+                lane=None,
+                sync_result=(np.empty(0, dtype=np.float32), empty_val),
+            )
+
+        profile = self.profile
+        started = time.perf_counter() if profile is not None else 0.0
+        if self.supports_async_legal_eval:
+            if self._cuda_executor is None:
+                self._cuda_executor = CudaBatchExecutor(
+                    self.net,
+                    self.device,
+                    graph_mode=self.graph_mode,
+                    profile=profile,
+                    graph_buckets=self.graph_buckets,
+                )
+            lane = self._async_next_lane
+            if self._async_lane_in_flight[lane]:
+                lane = 1 - lane
+                if self._async_lane_in_flight[lane]:
+                    raise RuntimeError(
+                        "at most 2 async legal evaluations may be in flight simultaneously"
+                    )
+            res = self._cuda_executor.forward_async_on_stream(
+                contiguous, lane, wdl=wdl
+            )
+            if res is not None:
+                logits, out_val = res
+                if profile is not None:
+                    profile.add_count("network.calls")
+                    profile.add_count("network.positions", n)
+                    profile.add_bytes("network.input", contiguous.nbytes)
+                if self._async_d2h_done is None:
+                    self._async_d2h_done = (torch.cuda.Event(), torch.cuda.Event())
+                device = logits.device
+                stream = self._cuda_executor._compute_stream
+                if n_legal > 0:
+                    cur_gh = self._async_gather_host[lane]
+                    if cur_gh is None or cur_gh.numel() < n_legal:
+                        cap = max(n_legal, 4096 if cur_gh is None else cur_gh.numel() * 2)
+                        self._async_gather_host[lane] = torch.empty(
+                            cap, dtype=torch.int64, pin_memory=True
+                        )
+                        with torch.cuda.stream(stream):
+                            self._async_gather_dev[lane] = torch.empty(
+                                cap, dtype=torch.int64, device=device
+                            )
+                    gh_view = self._async_gather_host[lane][:n_legal]
+                    gh_view.copy_(torch.from_numpy(linear_idx))
+                total_floats = n_legal + (3 * n if wdl else n)
+                cur_od = self._async_out_dev[lane]
+                if cur_od is None or cur_od.numel() < total_floats:
+                    cap = max(total_floats, 4096 if cur_od is None else cur_od.numel() * 2)
+                    with torch.cuda.stream(stream):
+                        self._async_out_dev[lane] = torch.empty(
+                            cap, dtype=torch.float32, device=device
+                        )
+                    self._async_out_host[lane] = torch.empty(
+                        cap, dtype=torch.float32, pin_memory=True
+                    )
+                out_dev = self._async_out_dev[lane][:total_floats]
+                out_host = self._async_out_host[lane][:total_floats]
+                with torch.cuda.stream(stream):
+                    if n_legal > 0:
+                        gd_view = self._async_gather_dev[lane][:n_legal]
+                        gd_view.copy_(self._async_gather_host[lane][:n_legal], non_blocking=True)
+                        out_dev[:n_legal].copy_(torch.take(logits, gd_view))
+                    out_dev[n_legal:].copy_(out_val.reshape(-1))
+                    out_host.copy_(out_dev, non_blocking=True)
+                    self._async_d2h_done[lane].record(stream)
+                self._async_lane_in_flight[lane] = True
+                self._async_next_lane = 1 - lane
+                return _PendingLegalEval(
+                    n=n, n_legal=n_legal, wdl=wdl, lane=lane, started=started
+                )
+
+        # Fallback: CPU, eager CUDA (graph_mode='off'), or n > max_bucket.
+        if wdl:
+            logits, out_val, _ = self._forward_policy_wdl(contiguous)
         else:
-            gather_t = torch.from_numpy(np.ascontiguousarray(linear_indices)).to(device)
-        gathered_t = torch.take(logits, gather_t).float()
-        if self._use_cuda_autocast:
-            packed = torch.cat((gathered_t, wdl.reshape(-1).float())).cpu().numpy()
-            gathered = packed[:n_legal]
-            wdl_np = packed[n_legal:].reshape(n, 3)
-        else:
-            gathered = gathered_t.cpu().numpy()
-            wdl_np = wdl.float().cpu().numpy()
+            logits, out_val, _ = self._forward_policy_value(contiguous)
+        result = self._gather_legal_sync(
+            logits, out_val, linear_idx, n, wdl=wdl, started=started
+        )
+        return _PendingLegalEval(
+            n=n, n_legal=n_legal, wdl=wdl, lane=None, sync_result=result
+        )
+
+    @torch.inference_mode()
+    def finish_legal_eval(
+        self, pending: _PendingLegalEval
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Wait for a submitted legal-move evaluation and return copied NumPy results."""
+        if pending.consumed:
+            raise RuntimeError("PendingLegalEval has already been finished")
+        pending.consumed = True
+        if pending.sync_result is not None:
+            return pending.sync_result
+
+        lane = pending.lane
+        assert lane is not None and self._async_d2h_done is not None
+        try:
+            self._async_d2h_done[lane].synchronize()
+            total_floats = pending.n_legal + (3 * pending.n if pending.wdl else pending.n)
+            out_host = self._async_out_host[lane]
+            assert out_host is not None
+            packed = out_host[:total_floats].numpy()
+            gathered = packed[: pending.n_legal].copy()
+            val_np = (
+                packed[pending.n_legal :].reshape(pending.n, 3).copy()
+                if pending.wdl
+                else packed[pending.n_legal :].copy()
+            )
+        finally:
+            self._async_lane_in_flight[lane] = False
+
+        profile = self.profile
         if profile is not None:
-            profile.add_seconds("network.legal_gather", time.perf_counter() - started)
+            profile.add_seconds("network.legal_gather", time.perf_counter() - pending.started)
             profile.add_count("network.legal_gather_calls")
             profile.add_bytes("network.legal_gather", gathered.nbytes)
-            profile.add_bytes("network.value_d2h", wdl_np.nbytes)
-        return gathered, wdl_np
+            profile.add_bytes("network.value_d2h", val_np.nbytes)
+        return gathered, val_np

@@ -55,6 +55,11 @@ struct LegalCsr {
   std::vector<int> offsets;
 };
 
+struct LegalLinearCsr {
+  std::vector<std::int64_t> linear_indices;
+  std::vector<int> offsets;
+};
+
 struct GameActorSample {
   std::vector<float> planes;
   std::vector<float> policy;
@@ -91,6 +96,7 @@ class GameActorBatch {
   int positions_needing_eval(float* out_planes, int capacity, std::vector<int>& actor_ids);
   std::vector<int> pending_net_ids() const;
   LegalCsr pending_legal_csr() const;
+  LegalLinearCsr pending_legal_linear_csr() const;
   void apply_eval(const std::vector<int>& actor_ids, const float* logits, const float* values,
                   int n);
   void apply_eval_wdl(const std::vector<int>& actor_ids, const float* logits, const float* wdl,

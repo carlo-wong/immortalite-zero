@@ -60,6 +60,7 @@ from .selfplay import (
     WDL_UNLABELED,
     _native_match_actors_ready,
     _opening_row,
+    _pingpong_enabled,
     expand_samples_by_policy_surprise,
     play_game_gen,
     play_games_batched,
@@ -2979,7 +2980,17 @@ def main() -> None:
             game_bar.close()
             selfplay_dt = time.time() - t0
             if local_it == 0 and args.device.startswith("cuda"):
-                print(f"inference: {evaluator.inference_backend_summary()}", flush=True)
+                pp = int(
+                    selfplay_pool is None
+                    and _pingpong_enabled()
+                    and n_games >= 2
+                    and cfg.train.selfplay_concurrency >= 2
+                    and evaluator.supports_async_legal_eval
+                )
+                print(
+                    f"inference: {evaluator.inference_backend_summary()} pingpong={pp}",
+                    flush=True,
+                )
             gpu_util_pct = _read_gpu_util_pct() if args.device.startswith("cuda") else float("nan")
             buffer_min_iter, buffer_max_iter = _buffer_iter_range(buffer)
 

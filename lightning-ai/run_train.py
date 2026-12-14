@@ -56,7 +56,7 @@ TRAIN = {
     "games": 160,
     "train_steps": 500,  # ~5.3x sample reuse on ~18k uniform-200-sim samples/iter
     "concurrency": 160,
-    "selfplay_workers": 4,  # Lightning T4 vCPUs; CUDA central inference auto-enables
+    "selfplay_workers": 1,  # in-process 2-batch CUDA ping-pong (zero IPC, overlaps CPU MCTS + GPU)
     "replay_buffer": 150_000,
     "replay_window": 150_000,
     # Exact Football 3-1-0 MaxN search contempt (W - L - D/3 for both sides in search only;
@@ -296,6 +296,8 @@ def main() -> None:
         print("device:     ", torch.cuda.get_device_name(0))
         if TRAIN["selfplay_workers"] > 1:
             print("self-play:  central inference auto-enabled (one training-process CUDA owner)")
+        else:
+            print("self-play:  in-process 2-batch CUDA ping-pong (zero IPC, overlaps CPU MCTS + GPU)")
         print("TRAIN:      ", TRAIN)
         if reset_optimizer:
             print("optimizer:  reset once (legacy checkpoint has no WDL head stamp)")

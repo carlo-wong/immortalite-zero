@@ -280,6 +280,29 @@ LegalCsr GameActorBatch::pending_legal_csr() const {
   return out;
 }
 
+LegalLinearCsr GameActorBatch::pending_legal_linear_csr() const {
+  LegalLinearCsr out;
+  out.offsets.reserve(last_eval_actor_ids_.size() + 1);
+  size_t legal_count = 0;
+  for (int id : last_eval_actor_ids_) {
+    const auto& actor = *actors_[static_cast<size_t>(id)];
+    legal_count += actor.session->pending_legal_indices().size();
+  }
+  out.linear_indices.reserve(legal_count);
+  out.offsets.push_back(0);
+  std::int64_t row_base = 0;
+  for (int id : last_eval_actor_ids_) {
+    const auto& actor = *actors_[static_cast<size_t>(id)];
+    const auto& legal = actor.session->pending_legal_indices();
+    for (int idx : legal) {
+      out.linear_indices.push_back(row_base + static_cast<std::int64_t>(idx));
+    }
+    out.offsets.push_back(static_cast<int>(out.linear_indices.size()));
+    row_base += static_cast<std::int64_t>(POLICY_SIZE);
+  }
+  return out;
+}
+
 void GameActorBatch::begin_eval_validation() {
   ++eval_validation_generation_;
   if (eval_validation_generation_ == 0) {

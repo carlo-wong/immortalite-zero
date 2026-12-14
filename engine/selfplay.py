@@ -720,6 +720,268 @@ def _native_actor_config(cfg: Config, simulations: int, add_noise: bool,
     }
 
 
+def _pingpong_enabled() -> bool:
+    from ._env import env_flag
+
+    return env_flag("IMMORTALITE_ZERO_PINGPONG", default=True)
+
+
+def _service_native_tablebase(batch: Any, tablebase: Any | None) -> None:
+    requests = batch.tablebase_requests()
+    if not requests:
+        return
+    ids = np.asarray([request["actor_id"] for request in requests], dtype=np.int32)
+    outcomes = np.zeros(len(requests), dtype=np.int32)  # Unavailable
+    for row, request in enumerate(requests):
+        if tablebase is None:
+            continue
+        board = chess.Board(request["fen"])
+        try:
+            wdl = int(tablebase.probe_wdl(board))
+        except (KeyError, chess.syzygy.MissingTableError):
+            continue
+        outcomes[row] = 1 if wdl == 2 else 2 if wdl == -2 else 3
+    batch.apply_tablebase(ids, outcomes)
+
+
+def _drain_native_completed(
+    batch: Any,
+    cfg: Config,
+    start_moves: list[list[str]] | None,
+    source_iter: int,
+    completed: list[GameResult],
+    on_game_finished: Callable[[GameResult], None] | None,
+) -> int:
+    raw = batch.take_completed()
+    games = raw["games"]
+    if not games:
+        return 0
+    raw_wdl = raw["wdl"] if ("wdl" in raw and cfg.train.value_target == "wdl_q_z") else None
+    raw_root_wdl = raw["root_wdl"] if "root_wdl" in raw else None
+    surprises = raw["policy_surprise"] if "policy_surprise" in raw else None
+    for meta in games:
+        start, end = int(meta["sample_start"]), int(meta["sample_end"])
+        samples = [
+            Sample(
+                np.asarray(raw["planes"][row], dtype=np.float16),
+                np.asarray(raw["policies"][row], dtype=np.float16),
+                _color_from_native(int(raw["players"][row])),
+                float(raw["values"][row]),
+                source_iter=source_iter,
+                root_q=float(raw["root_q"][row]),
+                policy_surprise=(
+                    float(surprises[row]) if surprises is not None else 0.0
+                ),
+                wdl_probs=(
+                    (float(raw_wdl[row, 0]), float(raw_wdl[row, 1]), float(raw_wdl[row, 2]))
+                    if raw_wdl is not None
+                    else None
+                ),
+                root_wdl=(
+                    (float(raw_root_wdl[row, 0]), float(raw_root_wdl[row, 1]), float(raw_root_wdl[row, 2]))
+                    if raw_root_wdl is not None
+                    else None
+                ),
+            )
+            for row in range(start, end)
+        ]
+        winner_value = int(meta["winner"])
+        termination = str(meta["termination"])
+        winner = None if winner_value < 0 else _color_from_native(winner_value)
+        assign_sample_wdl(
+            samples,
+            termination=termination,
+            winner=winner,
+            enabled=bool(cfg.net.wdl_head),
+        )
+        game = GameResult(
+            samples=samples,
+            termination=termination,
+            winner=winner,
+            moves=list(meta["moves"]),
+            opening_prefix_plies=(
+                len(start_moves[int(meta["actor_id"])]) if start_moves is not None else 0
+            ),
+        )
+        completed.append(game)
+        if on_game_finished is not None:
+            on_game_finished(game)
+    return len(games)
+
+
+@dataclass
+class _PingPongSlot:
+    batch: Any
+    out: np.ndarray
+    num_games: int
+    start_moves: list[list[str]] | None
+    completed_count: int = 0
+    ready: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool] | None = None
+    inflight: tuple[np.ndarray, np.ndarray, Any] | None = None
+
+
+def _prepare_pingpong_slot(
+    slot: _PingPongSlot,
+    cfg: Config,
+    tablebase: Any | None,
+    source_iter: int,
+    completed: list[GameResult],
+    on_game_finished: Callable[[GameResult], None] | None,
+    use_linear_csr: bool,
+) -> bool:
+    """Advance tablebase/completions until slot needs an NN eval or has finished all games."""
+    while slot.completed_count < slot.num_games:
+        _service_native_tablebase(slot.batch, tablebase)
+        actor_ids, planes = slot.batch.positions_needing_eval(slot.out)
+        if len(actor_ids):
+            if use_linear_csr:
+                legal_indices, legal_offsets = slot.batch.pending_legal_linear_csr()
+            else:
+                legal_indices, legal_offsets = slot.batch.pending_legal_csr()
+            slot.ready = (actor_ids, planes, legal_indices, legal_offsets, use_linear_csr)
+            return True
+        drained = _drain_native_completed(
+            slot.batch, cfg, slot.start_moves, source_iter, completed, on_game_finished
+        )
+        slot.completed_count += drained
+        if (
+            drained == 0
+            and slot.completed_count < slot.num_games
+            and not slot.batch.tablebase_requests()
+        ):
+            raise RuntimeError("GameActorBatch stalled with no pending evals or completions")
+    slot.ready = None
+    return False
+
+
+def _play_games_native_actors_pingpong(
+    native: Any,
+    evaluator: Any,
+    cfg: Config,
+    simulations: int,
+    num_games: int,
+    concurrency: int,
+    on_game_finished: Callable[[GameResult], None] | None,
+    on_step: Callable[[int], None] | None,
+    tablebase: Any | None,
+    *,
+    add_noise: bool,
+    exploration_moves: int,
+    source_iter: int,
+    profile: ProfileCounters | None,
+    start_moves: list[list[str]] | None,
+    slot_seeds: tuple[int, int],
+) -> list[GameResult]:
+    """Run two GameActorBatch pools in-process, overlapping C++ MCTS with async CUDA eval."""
+    n0 = num_games // 2
+    n1 = num_games - n0
+    c0 = min(n0, max(1, concurrency // 2))
+    c1 = min(n1, max(1, concurrency - c0))
+    actor_cfg = _native_actor_config(
+        cfg, simulations, add_noise, exploration_moves, has_tablebase=tablebase is not None
+    )
+    mcts_cfg = _mcts_cfg_dict(cfg)
+    moves_0 = None if start_moves is None else start_moves[:n0]
+    moves_1 = None if start_moves is None else start_moves[n0:]
+    slots = [
+        _PingPongSlot(
+            batch=native.GameActorBatch(n0, actor_cfg, mcts_cfg, int(slot_seeds[0]), moves_0),
+            out=np.empty((c0, 20, 8, 8), dtype=np.float32),
+            num_games=n0,
+            start_moves=moves_0,
+        ),
+        _PingPongSlot(
+            batch=native.GameActorBatch(n1, actor_cfg, mcts_cfg, int(slot_seeds[1]), moves_1),
+            out=np.empty((c1, 20, 8, 8), dtype=np.float32),
+            num_games=n1,
+            start_moves=moves_1,
+        ),
+    ]
+    use_wdl = (
+        bool(getattr(evaluator, "has_wdl", False))
+        and hasattr(slots[0].batch, "apply_eval_legal_wdl")
+    )
+    use_linear_csr = (
+        hasattr(slots[0].batch, "pending_legal_linear_csr")
+        and bool(getattr(evaluator, "supports_linear_legal_indices", False))
+    )
+
+    def _submit(slot: _PingPongSlot) -> None:
+        assert slot.ready is not None
+        actor_ids, planes, legal_indices, legal_offsets, is_linear = slot.ready
+        slot.ready = None
+        if profile is not None:
+            profile.add_count("selfplay.evaluated_positions", len(actor_ids))
+            profile.observe("batch_width", len(actor_ids))
+        pending = evaluator.submit_legal_eval(
+            planes,
+            legal_indices,
+            legal_offsets,
+            wdl=use_wdl,
+            linear_indices=is_linear,
+        )
+        slot.inflight = (actor_ids, legal_offsets, pending)
+
+    completed: list[GameResult] = []
+    try:
+        if _prepare_pingpong_slot(
+            slots[0], cfg, tablebase, source_iter, completed, on_game_finished, use_linear_csr
+        ):
+            _submit(slots[0])
+        _prepare_pingpong_slot(
+            slots[1], cfg, tablebase, source_iter, completed, on_game_finished, use_linear_csr
+        )
+
+        cur = 0
+        while slots[0].completed_count + slots[1].completed_count < num_games:
+            other = 1 - cur
+            # Enqueue the other slot BEFORE waiting on `cur` so the GPU transitions
+            # back-to-back with zero idle bubble while CPU processes `cur`.
+            if slots[other].inflight is None and slots[other].ready is not None:
+                _submit(slots[other])
+
+            if slots[cur].inflight is not None:
+                actor_ids, legal_offsets, pending = slots[cur].inflight
+                slots[cur].inflight = None
+                legal_logits, out_val = evaluator.finish_legal_eval(pending)
+                if use_wdl:
+                    slots[cur].batch.apply_eval_legal_wdl(
+                        actor_ids, legal_logits, legal_offsets, out_val
+                    )
+                else:
+                    slots[cur].batch.apply_eval_legal(
+                        actor_ids, legal_logits, legal_offsets, out_val
+                    )
+                if on_step is not None:
+                    on_step(len(actor_ids))
+                slots[cur].completed_count += _drain_native_completed(
+                    slots[cur].batch, cfg, slots[cur].start_moves, source_iter,
+                    completed, on_game_finished,
+                )
+                _prepare_pingpong_slot(
+                    slots[cur], cfg, tablebase, source_iter, completed,
+                    on_game_finished, use_linear_csr,
+                )
+            elif slots[cur].ready is not None:
+                _submit(slots[cur])
+                continue
+
+            if slots[other].inflight is not None or slots[other].ready is not None:
+                cur = other
+            elif slots[cur].inflight is None and slots[cur].ready is None:
+                break
+    finally:
+        for slot in slots:
+            if slot.inflight is not None:
+                _, _, pending = slot.inflight
+                slot.inflight = None
+                try:
+                    evaluator.finish_legal_eval(pending)
+                except BaseException:
+                    pass
+    return completed
+
+
 def play_games_batched_native_actors(
     evaluator: NetEvaluator,
     cfg: Config,
@@ -734,6 +996,9 @@ def play_games_batched_native_actors(
     exploration_moves: int = _EXPLORATION_MOVES,
     source_iter: int = 0,
     profile: ProfileCounters | None = None,
+    base_seed: int | None = None,
+    pingpong: bool | None = None,
+    slot_seeds: tuple[int, int] | None = None,
 ) -> list[GameResult]:
     """Drive persistent native game actors while retaining Python NN and Syzygy ownership."""
     if num_games <= 0:
@@ -748,6 +1013,62 @@ def play_games_batched_native_actors(
 
     total_started = time.perf_counter() if profile is not None else 0.0
     start_moves = _selfplay_start_moves(cfg, num_games)
+
+    can_pingpong = (
+        num_games >= 2
+        and concurrency >= 2
+        and hasattr(evaluator, "submit_legal_eval")
+        and hasattr(evaluator, "finish_legal_eval")
+    )
+    use_pingpong = (
+        bool(pingpong) and can_pingpong
+        if pingpong is not None
+        else (
+            _pingpong_enabled()
+            and can_pingpong
+            and bool(getattr(evaluator, "supports_async_legal_eval", False))
+        )
+    )
+    if use_pingpong:
+        if slot_seeds is not None:
+            seeds = (int(slot_seeds[0]), int(slot_seeds[1]))
+        else:
+            s0 = (
+                int(base_seed)
+                if base_seed is not None
+                else int(np.random.randint(0, 2**31 - 1))
+            )
+            seeds = (s0, (s0 + 1) & 0x7FFFFFFF)
+        completed = _play_games_native_actors_pingpong(
+            native,
+            evaluator,
+            cfg,
+            simulations,
+            num_games,
+            concurrency,
+            on_game_finished=on_game_finished,
+            on_step=on_step,
+            tablebase=tablebase,
+            add_noise=add_noise,
+            exploration_moves=exploration_moves,
+            source_iter=source_iter,
+            profile=profile,
+            start_moves=start_moves,
+            slot_seeds=seeds,
+        )
+        if profile is not None:
+            profile.add_seconds("selfplay.total", time.perf_counter() - total_started)
+            profile.add_count("selfplay.games", len(completed))
+            for game in completed:
+                profile.add_count(f"termination.{game.termination}")
+                profile.observe("game_length", len(game.samples))
+        return completed
+
+    seed = (
+        int(base_seed)
+        if base_seed is not None
+        else int(np.random.randint(0, 2**31 - 1))
+    )
     batch = native.GameActorBatch(
         num_games,
         _native_actor_config(
@@ -755,26 +1076,17 @@ def play_games_batched_native_actors(
             has_tablebase=tablebase is not None,
         ),
         _mcts_cfg_dict(cfg),
-        int(np.random.randint(0, 2**31 - 1)),
+        seed,
         start_moves if start_moves is not None else None,
+    )
+    use_linear_csr = (
+        hasattr(batch, "pending_legal_linear_csr")
+        and bool(getattr(evaluator, "supports_linear_legal_indices", False))
     )
     completed: list[GameResult] = []
     out = np.empty((max(1, concurrency), 20, 8, 8), dtype=np.float32)
     while len(completed) < num_games:
-        requests = batch.tablebase_requests()
-        if requests:
-            ids = np.asarray([request["actor_id"] for request in requests], dtype=np.int32)
-            outcomes = np.zeros(len(requests), dtype=np.int32)  # Unavailable
-            for row, request in enumerate(requests):
-                if tablebase is None:
-                    continue
-                board = chess.Board(request["fen"])
-                try:
-                    wdl = int(tablebase.probe_wdl(board))
-                except (KeyError, chess.syzygy.MissingTableError):
-                    continue
-                outcomes[row] = 1 if wdl == 2 else 2 if wdl == -2 else 3
-            batch.apply_tablebase(ids, outcomes)
+        _service_native_tablebase(batch, tablebase)
 
         actor_ids, planes = batch.positions_needing_eval(out)
         if len(actor_ids):
@@ -786,15 +1098,31 @@ def play_games_batched_native_actors(
                 and hasattr(batch, "apply_eval_wdl")
             )
             if use_wdl and hasattr(evaluator, "evaluate_legal_wdl") and hasattr(batch, "apply_eval_legal_wdl"):
-                legal_indices, legal_offsets = batch.pending_legal_csr()
-                legal_logits, wdl = evaluator.evaluate_legal_wdl(planes, legal_indices, legal_offsets)
+                if use_linear_csr:
+                    legal_indices, legal_offsets = batch.pending_legal_linear_csr()
+                    legal_logits, wdl = evaluator.evaluate_legal_wdl(
+                        planes, legal_indices, legal_offsets, linear_indices=True
+                    )
+                else:
+                    legal_indices, legal_offsets = batch.pending_legal_csr()
+                    legal_logits, wdl = evaluator.evaluate_legal_wdl(
+                        planes, legal_indices, legal_offsets
+                    )
                 batch.apply_eval_legal_wdl(actor_ids, legal_logits, legal_offsets, wdl)
             elif use_wdl and hasattr(evaluator, "evaluate_planes_wdl"):
                 logits, wdl = evaluator.evaluate_planes_wdl(planes)
                 batch.apply_eval_wdl(actor_ids, logits, wdl)
             elif hasattr(evaluator, "evaluate_legal"):
-                legal_indices, legal_offsets = batch.pending_legal_csr()
-                legal_logits, values = evaluator.evaluate_legal(planes, legal_indices, legal_offsets)
+                if use_linear_csr:
+                    legal_indices, legal_offsets = batch.pending_legal_linear_csr()
+                    legal_logits, values = evaluator.evaluate_legal(
+                        planes, legal_indices, legal_offsets, linear_indices=True
+                    )
+                else:
+                    legal_indices, legal_offsets = batch.pending_legal_csr()
+                    legal_logits, values = evaluator.evaluate_legal(
+                        planes, legal_indices, legal_offsets
+                    )
                 batch.apply_eval_legal(actor_ids, legal_logits, legal_offsets, values)
             else:
                 logits, values = evaluator.evaluate_planes(planes)
@@ -802,58 +1130,9 @@ def play_games_batched_native_actors(
             if on_step is not None:
                 on_step(len(actor_ids))
 
-        raw = batch.take_completed()
-        games = raw["games"]
-        raw_wdl = raw["wdl"] if ("wdl" in raw and cfg.train.value_target == "wdl_q_z") else None
-        raw_root_wdl = raw["root_wdl"] if "root_wdl" in raw else None
-        for meta in games:
-            start, end = int(meta["sample_start"]), int(meta["sample_end"])
-            surprises = raw["policy_surprise"] if "policy_surprise" in raw else None
-            samples = [
-                Sample(
-                    np.asarray(raw["planes"][row], dtype=np.float16),
-                    np.asarray(raw["policies"][row], dtype=np.float16),
-                    _color_from_native(int(raw["players"][row])),
-                    float(raw["values"][row]),
-                    source_iter=source_iter,
-                    root_q=float(raw["root_q"][row]),
-                    policy_surprise=(
-                        float(surprises[row]) if surprises is not None else 0.0
-                    ),
-                    wdl_probs=(
-                        (float(raw_wdl[row, 0]), float(raw_wdl[row, 1]), float(raw_wdl[row, 2]))
-                        if raw_wdl is not None
-                        else None
-                    ),
-                    root_wdl=(
-                        (float(raw_root_wdl[row, 0]), float(raw_root_wdl[row, 1]), float(raw_root_wdl[row, 2]))
-                        if raw_root_wdl is not None
-                        else None
-                    ),
-                )
-                for row in range(start, end)
-            ]
-            winner_value = int(meta["winner"])
-            termination = str(meta["termination"])
-            winner = None if winner_value < 0 else _color_from_native(winner_value)
-            assign_sample_wdl(
-                samples,
-                termination=termination,
-                winner=winner,
-                enabled=bool(cfg.net.wdl_head),
-            )
-            game = GameResult(
-                samples=samples,
-                termination=termination,
-                winner=winner,
-                moves=list(meta["moves"]),
-                opening_prefix_plies=(
-                    len(start_moves[int(meta["actor_id"])]) if start_moves is not None else 0
-                ),
-            )
-            completed.append(game)
-            if on_game_finished is not None:
-                on_game_finished(game)
+        _drain_native_completed(
+            batch, cfg, start_moves, source_iter, completed, on_game_finished
+        )
     if profile is not None:
         profile.add_seconds("selfplay.total", time.perf_counter() - total_started)
         profile.add_count("selfplay.games", len(completed))
@@ -1606,10 +1885,14 @@ class SelfplayWorkerPool:
                 evaluator, self._arena, self._request_queue, self._response_queues, self.inference
             )
             try:
+                next_progress = 0.0
                 while not async_result.ready():
                     broker.service_once(0.001)
                     if on_progress is not None:
-                        on_progress(int(self._games_done.value))
+                        now = time.monotonic()
+                        if now >= next_progress:
+                            on_progress(int(self._games_done.value))
+                            next_progress = now + 0.2
                 broker.drain_until(async_result.ready, poll_s=0.0)
             except BaseException:
                 broker.abort()
