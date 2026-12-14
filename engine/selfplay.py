@@ -7,7 +7,7 @@ import os
 import random
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Generator
 
 import chess
@@ -350,6 +350,15 @@ def play_game_gen(cfg: Config, simulations: int, *, add_noise: bool = True,
                   ) -> Generator[EvalRequest, tuple[np.ndarray, float], GameResult]:
     board = chess.Board()
     mcts = MCTS(None, cfg.mcts)
+    opening_plies = max(0, int(cfg.train.opening_root_policy_plies))
+    opening_temp = float(cfg.train.opening_root_policy_temp)
+    opening_mcts: MCTS | None = None
+    if (
+        opening_plies > 0
+        and opening_temp > 0.0
+        and abs(opening_temp - float(cfg.mcts.root_policy_temp)) > 1e-6
+    ):
+        opening_mcts = MCTS(None, replace(cfg.mcts, root_policy_temp=opening_temp))
     samples: list[Sample] = []
     moves: list[str] = []
     move_count = 0
@@ -395,7 +404,12 @@ def play_game_gen(cfg: Config, simulations: int, *, add_noise: bool = True,
         ply_noise = add_noise and is_full
 
         search_turn = board.turn
-        search = mcts.search_gen(board, simulations=ply_sims, add_noise=ply_noise)
+        ply_mcts = (
+            opening_mcts
+            if (ply_noise and opening_mcts is not None and move_count < opening_plies)
+            else mcts
+        )
+        search = ply_mcts.search_gen(board, simulations=ply_sims, add_noise=ply_noise)
         req = next(search)
         while True:
             logits, value = yield EvalRequest(req, search_turn)
@@ -672,7 +686,8 @@ def _native_apply_search_result(
 def _native_actor_config(cfg: Config, simulations: int, add_noise: bool,
                          exploration_moves: int, *, has_tablebase: bool = True,
                          allow_pcr: bool = True, allow_reuse_tree: bool = True,
-                         allow_sample_from_visits: bool = True) -> dict[str, Any]:
+                         allow_sample_from_visits: bool = True,
+                         allow_opening_root_policy_temp: bool = True) -> dict[str, Any]:
     return {
         "simulations": simulations,
         "max_game_moves": cfg.train.max_game_moves,
@@ -695,6 +710,12 @@ def _native_actor_config(cfg: Config, simulations: int, add_noise: bool,
         "reuse_tree": bool(cfg.train.reuse_tree) if allow_reuse_tree else False,
         "sample_from_visits": (
             bool(cfg.train.sample_from_visits) if allow_sample_from_visits else False
+        ),
+        "opening_root_policy_temp": (
+            float(cfg.train.opening_root_policy_temp) if allow_opening_root_policy_temp else 1.0
+        ),
+        "opening_root_policy_plies": (
+            int(cfg.train.opening_root_policy_plies) if allow_opening_root_policy_temp else 0
         ),
     }
 
@@ -1269,6 +1290,8 @@ def _config_to_dict(cfg: Config) -> dict:
             "full_search_prob": float(cfg.train.full_search_prob),
             "reuse_tree": bool(cfg.train.reuse_tree),
             "sample_from_visits": bool(cfg.train.sample_from_visits),
+            "opening_root_policy_temp": float(cfg.train.opening_root_policy_temp),
+            "opening_root_policy_plies": int(cfg.train.opening_root_policy_plies),
         },
     }
 
@@ -1839,6 +1862,7 @@ def play_match_batched_native_actors(
             allow_pcr=False,
             allow_reuse_tree=False,
             allow_sample_from_visits=False,
+            allow_opening_root_policy_temp=False,
         ),
         _mcts_cfg_dict(cfg),
         seed,

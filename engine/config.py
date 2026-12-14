@@ -129,6 +129,11 @@ class TrainConfig:
     # Blunder-free opening exploration: sample moves strictly from visit counts
     # (0-visit moves get exact 0.0 probability) instead of improved_policy.
     sample_from_visits: bool = False
+    # Early-ply root prior softmax temperature override during noisy self-play
+    # (e.g. temp=2.5, plies=1 softens only White move 1 from startpos without
+    # adding any human book or disturbing plies >= 1 / stored clean_priors).
+    opening_root_policy_temp: float = 1.0
+    opening_root_policy_plies: int = 0
 
 
 @dataclass

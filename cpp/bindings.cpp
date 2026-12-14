@@ -570,6 +570,8 @@ class PyGameActorBatch {
     get_i("fast_sims", cfg.fast_sims); get_f("full_search_prob", cfg.full_search_prob);
     get_b("reuse_tree", cfg.reuse_tree);
     get_b("sample_from_visits", cfg.sample_from_visits);
+    get_f("opening_root_policy_temp", cfg.opening_root_policy_temp);
+    get_i("opening_root_policy_plies", cfg.opening_root_policy_plies);
     return cfg;
   }
 

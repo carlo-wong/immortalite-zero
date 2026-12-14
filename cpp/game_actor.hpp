@@ -37,6 +37,11 @@ struct GameActorConfig {
   // Blunder-free opening exploration: sample moves strictly from visit counts
   // (0-visit moves get exact 0.0 probability) instead of improved_policy.
   bool sample_from_visits = false;
+  // Optional early-ply root prior softmax temperature override during noisy
+  // self-play (e.g. T=2.5 on ply 0 only to prevent White move-1 crowding while
+  // keeping clean_priors and plies >= opening_root_policy_plies unchanged).
+  float opening_root_policy_temp = 1.0f;
+  int opening_root_policy_plies = 0;
 };
 
 struct TablebaseRequest {

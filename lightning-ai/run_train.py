@@ -48,6 +48,8 @@ TRAIN = {
     "fpu_reduction": 0.25,  # relative FPU: clamp(parent_utility - 0.25, -1, 1)
     "c_puct": 1.25,  # matched in self-play and gates
     "root_policy_temp": 1.25,  # gentle root prior softening during noisy self-play
+    "opening_root_policy_temp": 2.5,  # ply-0-only prior softening (breaks 1.c4 crowding, zero book)
+    "opening_root_policy_plies": 1,
     "dirichlet_alpha": 0.30,
     "dirichlet_epsilon": 0.25,
     "gate_sims": 100,  # manual gate (run_gate.py / run_train_and_gate.py) only
@@ -216,6 +218,8 @@ def build_train_cmd(
         "--fpu-reduction", str(train_cfg["fpu_reduction"]),
         "--c-puct", str(train_cfg["c_puct"]),
         "--root-policy-temp", str(train_cfg["root_policy_temp"]),
+        "--opening-root-policy-temp", str(train_cfg["opening_root_policy_temp"]),
+        "--opening-root-policy-plies", str(train_cfg["opening_root_policy_plies"]),
         "--dirichlet-alpha", str(train_cfg["dirichlet_alpha"]),
         "--dirichlet-epsilon", str(train_cfg["dirichlet_epsilon"]),
         "--draw-penalty", str(train_cfg["draw_penalty"]),

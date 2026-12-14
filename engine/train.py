@@ -1437,6 +1437,8 @@ def play_match(net_a: ChessNet, net_b: ChessNet, cfg: Config,
     match_cfg.train.full_search_prob = 1.0
     match_cfg.train.reuse_tree = False
     match_cfg.train.sample_from_visits = False
+    match_cfg.train.opening_root_policy_temp = 1.0
+    match_cfg.train.opening_root_policy_plies = 0
     # No artificial ply cap — Syzygy, 50-move, threefold, etc. end games naturally.
     match_cfg.train.max_game_moves = 10_000
     # Disable resignation during strength evaluation matches
@@ -2372,6 +2374,14 @@ def main() -> None:
         help="root prior softmax temperature during noisy self-play (>1 softens priors; default 1.0)",
     )
     parser.add_argument(
+        "--opening-root-policy-temp", type=float, default=None,
+        help="early-ply root prior softmax temperature override during noisy self-play (default 1.0)",
+    )
+    parser.add_argument(
+        "--opening-root-policy-plies", type=int, default=None,
+        help="number of opening plies (move_count < this) using --opening-root-policy-temp (0 = disabled)",
+    )
+    parser.add_argument(
         "--sample-from-visits",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -2614,6 +2624,14 @@ def main() -> None:
         if float(args.root_policy_temp) <= 0.0:
             raise ValueError("--root-policy-temp must be > 0")
         cfg.mcts.root_policy_temp = float(args.root_policy_temp)
+    if args.opening_root_policy_temp is not None:
+        if float(args.opening_root_policy_temp) <= 0.0:
+            raise ValueError("--opening-root-policy-temp must be > 0")
+        cfg.train.opening_root_policy_temp = float(args.opening_root_policy_temp)
+    if args.opening_root_policy_plies is not None:
+        if int(args.opening_root_policy_plies) < 0:
+            raise ValueError("--opening-root-policy-plies must be >= 0")
+        cfg.train.opening_root_policy_plies = int(args.opening_root_policy_plies)
     if args.sample_from_visits is not None:
         cfg.train.sample_from_visits = bool(args.sample_from_visits)
     if args.exploration_moves is not None:
@@ -2747,6 +2765,7 @@ def main() -> None:
         f"draw_penalty={cfg.train.draw_penalty:.3f} "
         f"football_contempt={int(cfg.mcts.football_contempt)} "
         f"root_policy_temp={cfg.mcts.root_policy_temp:.2f} "
+        f"opening_root_policy_temp={cfg.train.opening_root_policy_temp:.2f}@{cfg.train.opening_root_policy_plies} "
         f"sample_from_visits={int(cfg.train.sample_from_visits)} "
         f"exploration_moves={cfg.train.exploration_moves} "
         f"value_target={cfg.train.value_target} "

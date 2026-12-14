@@ -18,6 +18,8 @@ from engine.mcts import MCTS
 from engine.network import ChessNet, FusedChessNet, NetEvaluator
 from engine.selfplay import (
     Sample,
+    _config_from_dict,
+    _config_to_dict,
     play_game,
     play_game_gen,
     play_games_batched_native_actors,
@@ -691,4 +693,98 @@ def test_sample_from_visits_low_temperature_no_overflow() -> None:
             break
     assert len(py_game.moves) == 6
     assert all(s.wdl_probs is not None and np.all(np.isfinite(s.wdl_probs)) for s in py_game.samples)
+
+
+def test_opening_root_policy_temp_ply0_only_cpp_and_python() -> None:
+    """Ply-0 opening_root_policy_temp softens move 1 only, keeping ply 1+ & gates untouched."""
+    start = chess.Board()
+    after_e4 = chess.Board()
+    after_e4.push_uci("e2e4")
+
+    ev = _ConstantWdlEvaluator(
+        default_wdl=(0.45, 0.20, 0.35),
+        preferred_moves=[(start, "c2c4"), (after_e4, "c7c5")],
+        preferred_logit=6.0,
+    )
+
+    def _make_cfg(*, opening_temp: float, opening_plies: int) -> Config:
+        cfg = Config()
+        cfg.net = NetConfig(blocks=1, filters=8, wdl_head=True)
+        cfg.mcts = MCTSConfig(
+            simulations=32,
+            c_puct=1.25,
+            dirichlet_epsilon=0.0,
+            root_policy_temp=1.0,
+            football_contempt=True,
+            draw_contempt=1.0 / 3.0,
+        )
+        cfg.train.value_target = "wdl_q_z"
+        cfg.train.sample_from_visits = True
+        cfg.train.exploration_moves = 4
+        cfg.train.move_temperature = 1.0
+        cfg.train.move_temperature_plies = 4
+        cfg.train.opening_root_policy_temp = opening_temp
+        cfg.train.opening_root_policy_plies = opening_plies
+        cfg.train.max_game_moves = 2
+        cfg.train.resign_plies = 0
+        return cfg
+
+    # 1. Config dict round-trip (worker-pool serialization).
+    cfg_on = _make_cfg(opening_temp=2.5, opening_plies=1)
+    rt = _config_from_dict(_config_to_dict(cfg_on))
+    assert rt.train.opening_root_policy_temp == pytest.approx(2.5)
+    assert rt.train.opening_root_policy_plies == 1
+
+    # 2. C++ native actors: ply-0 softening breaks c2c4 crowding when add_noise=True.
+    cfg_off = _make_cfg(opening_temp=1.0, opening_plies=0)
+    games_off = play_games_batched_native_actors(
+        ev, cfg_off, simulations=32, num_games=24, concurrency=24, add_noise=True, exploration_moves=4
+    )
+    games_on = play_games_batched_native_actors(
+        ev, cfg_on, simulations=32, num_games=24, concurrency=24, add_noise=True, exploration_moves=4
+    )
+    c4_off = sum(1 for g in games_off if g.moves[0] == "c2c4")
+    c4_on = sum(1 for g in games_on if g.moves[0] == "c2c4")
+    assert c4_off >= 20, f"expected peaked c2c4 without opening temp, got {c4_off}/24"
+    assert c4_on <= 14, f"expected ply-0 softening to spread move 1, got c2c4={c4_on}/24"
+
+    # 3. C++ native actors: disabled when add_noise=False (gates / deterministic eval).
+    games_nonoise = play_games_batched_native_actors(
+        ev, cfg_on, simulations=32, num_games=16, concurrency=16, add_noise=False, exploration_moves=4
+    )
+    c4_nonoise = sum(1 for g in games_nonoise if g.moves[0] == "c2c4")
+    assert c4_nonoise >= 14, f"add_noise=False must ignore opening_root_policy_temp, got {c4_nonoise}/16"
+
+    # 4. Python play_game_gen: ply-0 softened, ply-1 (after start_moves=['e2e4']) NOT softened.
+    np.random.seed(123)
+    py_ply0_c4 = 0
+    for _ in range(20):
+        gen = play_game_gen(cfg_on, simulations=32, add_noise=True, exploration_moves=4)
+        req = next(gen)
+        while True:
+            logits, wdl = ev.evaluate_wdl(req.board)
+            try:
+                req = gen.send((logits, wdl))
+            except StopIteration as stop:
+                if stop.value.moves[0] == "c2c4":
+                    py_ply0_c4 += 1
+                break
+    assert py_ply0_c4 <= 12, f"Python play_game_gen should soften ply 0, got c2c4={py_ply0_c4}/20"
+
+    py_ply1_c5 = 0
+    for _ in range(16):
+        gen = play_game_gen(
+            cfg_on, simulations=32, add_noise=True, exploration_moves=4, start_moves=["e2e4"]
+        )
+        req = next(gen)
+        while True:
+            logits, wdl = ev.evaluate_wdl(req.board)
+            try:
+                req = gen.send((logits, wdl))
+            except StopIteration as stop:
+                if stop.value.moves[1] == "c7c5":
+                    py_ply1_c5 += 1
+                break
+    assert py_ply1_c5 >= 14, f"ply 1 must NOT use opening_root_policy_temp, got c7c5={py_ply1_c5}/16"
+
 

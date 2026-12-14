@@ -165,16 +165,22 @@ void GameActorBatch::start_ply_search(Actor& actor) {
   actor.ply_is_full_search = is_full;
   const int ply_sims = is_full ? actor_cfg_.simulations : actor_cfg_.fast_sims;
   const bool ply_noise = actor_cfg_.add_noise && is_full;
+  MctsConfig ply_mcts_cfg = mcts_cfg_;
+  if (ply_noise && actor_cfg_.opening_root_policy_plies > 0 &&
+      actor.move_count < actor_cfg_.opening_root_policy_plies &&
+      actor_cfg_.opening_root_policy_temp > 0.0f) {
+    ply_mcts_cfg.root_policy_temp = actor_cfg_.opening_root_policy_temp;
+  }
   // Copy the live board (with repetition / 50-move history) instead of
   // replaying start-FEN + full UCI list every ply.
   if (actor_cfg_.reuse_tree && actor.reused_root) {
     actor.session = std::make_unique<MctsSession>(
-        actor.board, std::move(actor.reused_root), ply_sims, mcts_cfg_,
+        actor.board, std::move(actor.reused_root), ply_sims, ply_mcts_cfg,
         ply_noise, actor.rng(), true);
   } else {
     actor.reused_root.reset();
     actor.session = std::make_unique<MctsSession>(
-        actor.board, ply_sims, mcts_cfg_, ply_noise, actor.rng(), true);
+        actor.board, ply_sims, ply_mcts_cfg, ply_noise, actor.rng(), true);
   }
   actor.state = GameActorState::NeedEval;
 }
