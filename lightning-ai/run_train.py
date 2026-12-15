@@ -48,8 +48,8 @@ TRAIN = {
     "fpu_reduction": 0.25,  # relative FPU: clamp(parent_utility - 0.25, -1, 1)
     "c_puct": 1.25,  # matched in self-play and gates
     "root_policy_temp": 1.25,  # gentle root prior softening during noisy self-play
-    "opening_root_policy_temp": 2.5,  # ply-0-only prior softening (breaks 1.c4 crowding, zero book)
-    "opening_root_policy_plies": 1,
+    "opening_root_policy_temp": 1.0,  # disabled at iter 61 (2.5@1 broke 1.c4 crowding in 21-60, then caused 1.b3/1.e3 drift in 61-80)
+    "opening_root_policy_plies": 0,
     "dirichlet_alpha": 0.30,
     "dirichlet_epsilon": 0.25,
     "gate_sims": 100,  # manual gate (run_gate.py / run_train_and_gate.py) only
