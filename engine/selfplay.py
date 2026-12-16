@@ -571,6 +571,7 @@ def _opening_row(game_idx: int, a_is_white: bool, game: GameResult, winner: int)
         "game_idx": game_idx,
         "a_is_white": int(a_is_white),
         "opening_uci": " ".join(game.moves[:GATE_OPENING_PLIES]),
+        "moves_uci": " ".join(game.moves),
         "result": _gate_result_letter(winner, a_is_white),
         "termination": game.termination,
         "plies": len(game.samples),

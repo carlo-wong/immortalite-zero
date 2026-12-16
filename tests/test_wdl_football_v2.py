@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 
 import chess
+import chess.pgn
 import numpy as np
 import pytest
 import torch
@@ -26,9 +27,11 @@ from engine.selfplay import (
 )
 from engine.train import (
     _load_sample_shard,
+    _log_gate_metrics,
     _save_sample_shard,
     build_adamw,
     play_match,
+    save_gate_pgn,
     train_step,
 )
 from scripts.distill_shards import distill_from_shards, scalar_to_soft_wdl
@@ -879,21 +882,25 @@ def test_policy_target_visits_native_python_parity_and_validation() -> None:
     with pytest.raises(ValueError, match="policy_target"):
         _native.GameActorBatch(1, {"policy_target": "bogus"}, {}, 0)
 
-    # 4. Colab & Lightning recipes stay in sync on v2.4.5 zero-sum visits settings & version banner.
+    # 4. Colab & Lightning recipes stay in sync on v2.4.6 root-temp-1 settings & version banner.
     root = Path(__file__).resolve().parents[1]
     nb = json.loads((root / "colab" / "train.ipynb").read_text(encoding="utf-8"))
     banner = "".join(nb["cells"][0].get("source", []))
-    colab = ["".join(c.get("source", [])) for c in nb["cells"] if "TRAIN = {" in "".join(c.get("source", []))][0]
+    cell5 = "".join(nb["cells"][5].get("source", []))
+    cell8 = "".join(nb["cells"][8].get("source", []))
     m_banner = re.search(r"Notebook version:\*\*\s*`([^`]+)`", banner)
-    m_cell5 = re.search(r"NOTEBOOK_VERSION\s*=\s*'([^']+)'", colab)
-    assert m_banner and m_cell5 and m_banner.group(1) == m_cell5.group(1) == "v2.4.5-zero-sum-visits"
+    m_cell5 = re.search(r"NOTEBOOK_VERSION\s*=\s*'([^']+)'", cell5)
+    assert m_banner and m_cell5 and m_banner.group(1) == m_cell5.group(1) == "v2.4.6-root-temp-1"
     lightning = (root / "lightning-ai" / "run_train.py").read_text(encoding="utf-8")
-    assert "'policy_target': 'visits'" in colab
+    assert "'policy_target': 'visits'" in cell5
     assert '"policy_target": "visits"' in lightning
-    assert "--policy-target {TRAIN['policy_target']}" in colab
+    assert "--policy-target {TRAIN['policy_target']}" in cell5
     assert '"--policy-target", str(train_cfg["policy_target"])' in lightning
-    assert "'draw_penalty': 0.0" in colab and '"draw_penalty": 0.0' in lightning
-    assert "'football_contempt': False" in colab and '"football_contempt": False' in lightning
+    assert "'draw_penalty': 0.0" in cell5 and '"draw_penalty": 0.0' in lightning
+    assert "'football_contempt': False" in cell5 and '"football_contempt": False' in lightning
+    assert "'root_policy_temp': 1.0" in cell5
+    assert '"root_policy_temp": 1.0' in lightning
+    assert "save_gate_pgn" in cell8
 
 
 def test_native_session_selfplay_matches_actor_wdl_and_visits() -> None:
@@ -931,6 +938,144 @@ def test_native_session_selfplay_matches_actor_wdl_and_visits() -> None:
         np.testing.assert_allclose(s_actor.wdl_probs, s_sess.wdl_probs, atol=1e-5)
         np.testing.assert_allclose(s_actor.policy, s_sess.policy, atol=1e-4)
         assert s_actor.value == pytest.approx(s_sess.value, abs=1e-5)
+
+
+_GATE_PGN_POLARITY = (
+    # (a_is_white, result, pgn Result) — White/Black names follow a_is_white.
+    (0, "W", "0-1"),
+    (0, "D", "1/2-1/2"),
+    (0, "L", "1-0"),
+    (1, "W", "1-0"),
+    (1, "D", "1/2-1/2"),
+    (1, "L", "0-1"),
+)
+
+
+def test_gate_pgn_logging_and_roundtrip(tmp_path: Path) -> None:
+    """save_gate_pgn polarity + empty no-op, and live play_match -> _log_gate_metrics PGN roundtrip."""
+    empty_path = tmp_path / "empty" / "empty.pgn"
+    assert save_gate_pgn(str(empty_path), [], label_a="A", label_b="B") == 0
+    assert not empty_path.exists()
+    assert not empty_path.parent.exists()
+
+    no_moves_path = tmp_path / "no_moves.pgn"
+    assert (
+        save_gate_pgn(
+            str(no_moves_path),
+            [
+                {
+                    "game_idx": 0,
+                    "a_is_white": 1,
+                    "result": "W",
+                    "opening_uci": "e2e4",
+                    "termination": "checkmate",
+                    "plies": 10,
+                }
+            ],
+            label_a="A",
+            label_b="B",
+        )
+        == 0
+    )
+    assert not no_moves_path.exists()
+
+    moves_uci = "e2e4 e7e5 g1f3 b8c6"
+    polarity_rows = []
+    for game_idx, (a_is_white, result, _) in enumerate(_GATE_PGN_POLARITY):
+        polarity_rows.append(
+            {
+                "game_idx": game_idx,
+                "a_is_white": a_is_white,
+                "result": result,
+                "moves_uci": moves_uci,
+                "opening_uci": "e2e4 e7e5",
+                "termination": f"term_{a_is_white}_{result}",
+                "plies": 4 + game_idx,
+            }
+        )
+    polarity_path = tmp_path / "polarity.pgn"
+    assert save_gate_pgn(str(polarity_path), polarity_rows, label_a="cand", label_b="base") == 6
+    with polarity_path.open(encoding="utf-8") as f:
+        games = []
+        while True:
+            game = chess.pgn.read_game(f)
+            if game is None:
+                break
+            games.append(game)
+    assert len(games) == 6
+    for game, (a_is_white, result, pgn_result), row in zip(
+        games, _GATE_PGN_POLARITY, polarity_rows, strict=True
+    ):
+        white = "cand" if a_is_white else "base"
+        black = "base" if a_is_white else "cand"
+        assert game.headers["Result"] == pgn_result
+        assert game.headers["White"] == white
+        assert game.headers["Black"] == black
+        assert game.headers["Termination"] == row["termination"]
+        assert game.headers["PlyCount"] == str(len(moves_uci.split()))
+        assert game.headers["GameIdx"] == str(row["game_idx"])
+        assert game.headers["OpeningUCI"] == row["opening_uci"]
+        replayed = " ".join(move.uci() for move in game.mainline_moves())
+        assert replayed == moves_uci
+
+    torch.manual_seed(41)
+    net_cfg = NetConfig(
+        blocks=1, filters=8, se_channels=4, policy_head="conv", value_head="gap", wdl_head=True
+    )
+    net_a = ChessNet(net_cfg).eval()
+    net_b = ChessNet(net_cfg).eval()
+    cfg = Config()
+    cfg.net = net_cfg
+    cfg.mcts = MCTSConfig(simulations=4, dirichlet_epsilon=0.0)
+    cfg.train.max_game_moves = 12
+
+    metrics = play_match(
+        net_a,
+        net_b,
+        cfg,
+        n_games=4,
+        sims=4,
+        device="cpu",
+        exploration_moves=0,
+        workers=1,
+        concurrency=4,
+        openings=None,
+    )
+    assert metrics["games_played"] == 4
+    assert len(metrics["openings"]) == 4
+
+    log_dir = tmp_path / "gate_log"
+    _log_gate_metrics(str(log_dir), 80, 60, metrics, 4)
+
+    gates_csv = log_dir / "metrics_gates.csv"
+    openings_csv = log_dir / "metrics_gates_openings.csv"
+    pgn_path = log_dir / "gate_games" / "gate_0080_vs_0060.pgn"
+    assert gates_csv.is_file()
+    assert openings_csv.is_file()
+    openings_header = openings_csv.read_text(encoding="utf-8").splitlines()[0]
+    assert openings_header == "iter,prev_iter,game_idx,a_is_white,opening_uci,result,termination,plies"
+    assert len(openings_header.split(",")) == 8
+    assert pgn_path.is_file()
+
+    with pgn_path.open(encoding="utf-8") as f:
+        pgn_games = []
+        while True:
+            game = chess.pgn.read_game(f)
+            if game is None:
+                break
+            pgn_games.append(game)
+    assert len(pgn_games) == 4
+    pgn_by_idx = {}
+    for game in pgn_games:
+        replayed = " ".join(move.uci() for move in game.mainline_moves())
+        pgn_by_idx[int(game.headers["GameIdx"])] = replayed
+    assert set(pgn_by_idx) == {0, 1, 2, 3}
+    for i, row in enumerate(metrics["openings"]):
+        replayed = pgn_by_idx[int(row["game_idx"])]
+        assert replayed == metrics["openings"][i]["moves_uci"]
+        board = chess.Board()
+        for uci in replayed.split():
+            board.push_uci(uci)
 
 
 

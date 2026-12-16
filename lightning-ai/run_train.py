@@ -34,7 +34,7 @@ from studio_sleep import SLEEP_STUDIO, maybe_stop_studio
 STOP_INTERVAL = 20  # stop after completing iters 160, 180, 200, …
 
 TRAIN = {
-    # v2.4.5-zero-sum-visits: 10x128 SE-ResNet + 8x8x73 conv policy + GAP + primary 3-class WDL head.
+    # v2.4.6-root-temp-1: 10x128 SE-ResNet + 8x8x73 conv policy + GAP + primary 3-class WDL head.
     "blocks": 10,
     "filters": 128,
     "se_channels": 32,
@@ -47,7 +47,7 @@ TRAIN = {
     "reuse_tree": False,  # off: reused N/Q corrupts Dirichlet + root visits
     "fpu_reduction": 0.25,  # relative FPU: clamp(parent_utility - 0.25, -1, 1)
     "c_puct": 1.25,  # matched in self-play and gates
-    "root_policy_temp": 1.25,  # gentle root prior softening during noisy self-play
+    "root_policy_temp": 1.0,  # 1.0: pure AlphaZero/Lc0 root prior; 1.25 + visits caused policy-flattening loop
     "opening_root_policy_temp": 1.0,  # disabled (random_opening_probability=0.30 gives clean uniform ply-1 coverage)
     "opening_root_policy_plies": 0,
     "dirichlet_alpha": 0.30,

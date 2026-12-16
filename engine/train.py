@@ -20,9 +20,10 @@ import zipfile
 from copy import deepcopy
 from collections import Counter, deque
 from dataclasses import asdict
-from typing import Callable
+from typing import Any, Callable
 
 import chess
+import chess.pgn
 import chess.syzygy
 import numpy as np
 import torch
@@ -1253,6 +1254,81 @@ def backfill_gate_pairings(ckpt_dir: str) -> tuple[int, int]:
     return filled, empty
 
 
+def save_gate_pgn(
+    path: str,
+    openings: list[dict[str, Any]],
+    *,
+    label_a: str,
+    label_b: str,
+    event: str | None = None,
+) -> int:
+    """Write gate-match games to a PGN file. Returns the number of games written."""
+    rows = sorted(openings, key=lambda row: int(row.get("game_idx", 0)))
+    if not rows or not any("moves_uci" in row for row in rows):
+        return 0
+
+    games: list[chess.pgn.Game] = []
+    event_name = event or f"Gate {label_a} vs {label_b}"
+    for row in rows:
+        if "moves_uci" not in row:
+            continue
+        moves = str(row.get("moves_uci", "")).split()
+        a_is_white = bool(int(row.get("a_is_white", 0)))
+        result_letter = str(row.get("result", "D"))
+        if result_letter == "W":
+            pgn_result = "1-0" if a_is_white else "0-1"
+        elif result_letter == "L":
+            pgn_result = "0-1" if a_is_white else "1-0"
+        else:
+            pgn_result = "1/2-1/2"
+
+        game = chess.pgn.Game()
+        board = chess.Board()
+        node: chess.pgn.GameNode = game
+        for uci in moves:
+            if not uci:
+                break
+            try:
+                move = chess.Move.from_uci(uci)
+            except ValueError:
+                break
+            if move not in board.legal_moves:
+                break
+            board.push(move)
+            node = node.add_variation(move)
+
+        game.headers["Event"] = event_name
+        game.headers["Site"] = "Immortalite Zero"
+        game.headers["Round"] = str(int(row.get("game_idx", 0)) + 1)
+        game.headers["White"] = label_a if a_is_white else label_b
+        game.headers["Black"] = label_b if a_is_white else label_a
+        game.headers["Result"] = pgn_result
+        game.headers["Termination"] = str(row.get("termination", ""))
+        game.headers["PlyCount"] = str(len(board.move_stack))
+        game.headers["GameIdx"] = str(int(row.get("game_idx", 0)))
+        game.headers["OpeningUCI"] = str(row.get("opening_uci", ""))
+        games.append(game)
+
+    if not games:
+        return 0
+
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=parent, suffix=".pgn.tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            for game in games:
+                print(game, file=f, end="\n\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+    return len(games)
+
+
 def _log_gate_metrics(ckpt_dir: str, it: int, prev_it: int, metrics: dict, games: int) -> None:
     os.makedirs(ckpt_dir or ".", exist_ok=True)
     path = os.path.join(ckpt_dir, "metrics_gates.csv")
@@ -1313,6 +1389,15 @@ def _log_gate_metrics(ckpt_dir: str, it: int, prev_it: int, metrics: dict, games
         _atomic_append_csv_text(
             openings_path, opening_lines, header=GATE_OPENINGS_CSV_HEADER
         )
+    pgn_path = os.path.join(ckpt_dir, "gate_games", f"gate_{it:04d}_vs_{prev_it:04d}.pgn")
+    n_pgn = save_gate_pgn(
+        pgn_path,
+        openings,
+        label_a=f"iter_{it}",
+        label_b=f"iter_{prev_it}",
+    )
+    if n_pgn > 0:
+        print(f"gate pgn saved: {n_pgn} games -> {pgn_path}", flush=True)
     book_lines = metrics.get("book_lines")
     print(
         _opening_summary(
