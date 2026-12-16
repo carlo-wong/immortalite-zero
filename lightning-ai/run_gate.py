@@ -32,7 +32,7 @@ GATE_CONCURRENCY = 256
 # Masters book forces starts; no temperature after book (matches Colab TRAIN).
 GATE_EXPLORATION_MOVES = 0
 GATE_OPENINGS = "masters"  # "masters" | "none" | path to TSV
-DRAW_PENALTY = 1 / 3
+DRAW_PENALTY = 0.0
 C_PUCT = 1.25
 FPU_REDUCTION = 0.25
 

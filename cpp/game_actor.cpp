@@ -83,6 +83,9 @@ GameActorBatch::GameActorBatch(int game_count, const GameActorConfig& actor_cfg,
       actor_cfg_.value_target != "q_z" && actor_cfg_.value_target != "wdl_q_z") {
     throw std::invalid_argument("value_target must be 'outcome', 'root_q', 'q_z', or 'wdl_q_z'");
   }
+  if (actor_cfg_.policy_target != "gumbel" && actor_cfg_.policy_target != "visits") {
+    throw std::invalid_argument("policy_target must be 'gumbel' or 'visits'");
+  }
   if (actor_cfg_.value_q_ratio < 0.0f || actor_cfg_.value_q_ratio > 1.0f) {
     throw std::invalid_argument("value_q_ratio must be in [0, 1]");
   }
@@ -343,14 +346,36 @@ bool GameActorBatch::finish_search_step(Actor& actor) {
     complete(actor);
     return false;
   }
-  const auto improved = result.improved_policy(mcts_cfg_);
+  std::vector<double> improved_cache;
+  bool has_improved = false;
+  auto get_improved = [&]() -> const std::vector<double>& {
+    if (!has_improved) {
+      improved_cache = result.improved_policy(mcts_cfg_);
+      has_improved = true;
+    }
+    return improved_cache;
+  };
+  std::vector<double> target_policy;
+  if (actor_cfg_.policy_target == "visits") {
+    const double visit_sum = std::accumulate(result.visits.begin(), result.visits.end(), 0.0);
+    if (visit_sum > 0.0) {
+      target_policy.resize(result.visits.size());
+      for (size_t i = 0; i < result.visits.size(); ++i) {
+        target_policy[i] = result.visits[i] / visit_sum;
+      }
+    } else {
+      target_policy = get_improved();
+    }
+  } else {
+    target_policy = get_improved();
+  }
   if (actor.ply_is_full_search) {
     GameActorSample sample;
     sample.planes.resize(NUM_INPUT_PLANES * 64);
     fill_planes(actor.board, sample.planes.data());
     sample.policy.assign(POLICY_SIZE, 0.0f);
     for (size_t i = 0; i < result.indices.size(); ++i) {
-      sample.policy[static_cast<size_t>(result.indices[i])] = static_cast<float>(improved[i]);
+      sample.policy[static_cast<size_t>(result.indices[i])] = static_cast<float>(target_policy[i]);
     }
     sample.player = actor.board.side_to_move();
     sample.root_wdl = result.searched_root_wdl;
@@ -363,7 +388,7 @@ bool GameActorBatch::finish_search_step(Actor& actor) {
       sample.root_q = static_cast<float>(visit_sum > 0.0 ? q_sum / visit_sum : result.root_value);
     }
     sample.policy_surprise = static_cast<float>(
-        policy_kl_target_from_prior(result.clean_priors, improved));
+        policy_kl_target_from_prior(result.clean_priors, target_policy));
     actor.last_root_value = sample.root_q;
     actor.samples.push_back(std::move(sample));
 
@@ -412,11 +437,12 @@ bool GameActorBatch::finish_search_step(Actor& actor) {
         std::discrete_distribution<size_t> dist(probs.begin(), probs.end());
         chosen = dist(actor.rng);
       } else {
-        std::discrete_distribution<size_t> dist(improved.begin(), improved.end());
+        const auto& fallback = get_improved();
+        std::discrete_distribution<size_t> dist(fallback.begin(), fallback.end());
         chosen = dist(actor.rng);
       }
     } else {
-      std::vector<double> probs = improved;
+      std::vector<double> probs = get_improved();
       if (actor_cfg_.move_temperature_plies > 0 &&
           actor.move_count < actor_cfg_.move_temperature_plies &&
           std::abs(actor_cfg_.move_temperature - 1.0f) > 1e-12f) {

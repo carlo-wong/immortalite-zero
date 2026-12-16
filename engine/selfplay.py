@@ -15,6 +15,7 @@ import chess.syzygy
 import numpy as np
 import torch
 
+from ._python_mcts import mcts_outcome
 from .config import BeautyConfig, Config, MCTSConfig, NetConfig, TrainConfig
 from .encoding import NUM_INPUT_PLANES, POLICY_SIZE, board_to_planes, fill_planes_batch
 from .inference import (
@@ -236,6 +237,25 @@ def expand_samples_by_policy_surprise(
     return out if out else list(samples)
 
 
+def _validate_policy_target(policy_target: str) -> str:
+    value = str(policy_target)
+    if value not in ("gumbel", "visits"):
+        raise ValueError(f"policy_target must be 'gumbel' or 'visits', got {policy_target!r}")
+    return value
+
+
+def _policy_target_from_result(
+    result: SearchResult, improved: np.ndarray, policy_target: str
+) -> np.ndarray:
+    mode = _validate_policy_target(policy_target)
+    if mode == "visits":
+        visits = np.asarray(result.visits, dtype=np.float64)
+        total = float(visits.sum())
+        if total > 0.0:
+            return visits / total
+    return improved
+
+
 def _policy_surprise_from_result(result: SearchResult, improved: np.ndarray) -> float:
     from .policy_surprise import policy_kl_target_from_prior
 
@@ -423,6 +443,7 @@ def play_game_gen(cfg: Config, simulations: int, *, add_noise: bool = True,
             break
 
         improved = result.improved_policy()
+        target_policy = _policy_target_from_result(result, improved, cfg.train.policy_target)
         if is_full:
             if result.searched_root_wdl is not None:
                 root_wdl_t = (
@@ -438,7 +459,7 @@ def play_game_gen(cfg: Config, simulations: int, *, add_noise: bool = True,
             else:
                 last_root_value = float(result.searched_root_q)
             policy = np.zeros(POLICY_SIZE, dtype=np.float32)
-            for idx, p in zip(result.indices, improved):
+            for idx, p in zip(result.indices, target_policy):
                 policy[idx] = p
             samples.append(Sample(
                 board_to_planes(board).astype(np.float16),
@@ -446,7 +467,7 @@ def play_game_gen(cfg: Config, simulations: int, *, add_noise: bool = True,
                 board.turn,
                 source_iter=source_iter,
                 root_q=last_root_value,
-                policy_surprise=_policy_surprise_from_result(result, improved),
+                policy_surprise=_policy_surprise_from_result(result, target_policy),
                 root_wdl=root_wdl_t,
             ))
 
@@ -566,7 +587,7 @@ def play_game(evaluator: NetEvaluator, cfg: Config, simulations: int,
 
 
 def _finalize_native_game(state: _NativeGameState, cfg: Config) -> GameResult:
-    outcome = state.board.outcome(claim_draw=cfg.mcts.claim_draw)
+    outcome = mcts_outcome(state.board, claim_draw=cfg.mcts.claim_draw, in_search_tree=False)
     resigned = state.resigned_winner is not None
     tablebase_win = state.tablebase_winner is not None
     hit_max_moves = (
@@ -639,9 +660,22 @@ def _native_apply_search_result(
         return
 
     improved = result.improved_policy()
-    state.last_root_value = float(result.searched_root_q)
+    target_policy = _policy_target_from_result(result, improved, cfg.train.policy_target)
+    if result.searched_root_wdl is not None:
+        root_wdl_t = (
+            float(result.searched_root_wdl[0]),
+            float(result.searched_root_wdl[1]),
+            float(result.searched_root_wdl[2]),
+        )
+    else:
+        v_clamped = max(-1.0, min(1.0, float(result.searched_root_q)))
+        root_wdl_t = (0.5 * (1.0 + v_clamped), 0.0, 0.5 * (1.0 - v_clamped))
+    if cfg.train.value_target == "wdl_q_z":
+        state.last_root_value = root_wdl_t[0] - root_wdl_t[2]
+    else:
+        state.last_root_value = float(result.searched_root_q)
     policy = np.zeros(POLICY_SIZE, dtype=np.float32)
-    for idx, p in zip(result.indices, improved):
+    for idx, p in zip(result.indices, target_policy):
         policy[idx] = p
     state.samples.append(Sample(
         board_to_planes(state.board).astype(np.float16),
@@ -649,13 +683,14 @@ def _native_apply_search_result(
         state.board.turn,
         source_iter=state.source_iter,
         root_q=state.last_root_value,
-        policy_surprise=_policy_surprise_from_result(result, improved),
+        policy_surprise=_policy_surprise_from_result(result, target_policy),
+        root_wdl=root_wdl_t,
     ))
 
     resign_enabled = cfg.train.resign_plies > 0 and cfg.train.resign_threshold >= -1.0
     if resign_enabled and state.move_count >= cfg.train.resign_min_moves:
         player = state.board.turn
-        if result.searched_root_q <= cfg.train.resign_threshold:
+        if state.last_root_value <= cfg.train.resign_threshold:
             state.low_value_streak[player] += 1
         else:
             state.low_value_streak[player] = 0
@@ -666,12 +701,31 @@ def _native_apply_search_result(
             return
 
     if state.move_count < exploration_moves:
-        probs = improved.astype(np.float64)
-        probs = probs / probs.sum()
-        T = float(cfg.train.move_temperature)
-        temp_plies = int(cfg.train.move_temperature_plies)
-        if temp_plies > 0 and state.move_count < temp_plies and abs(T - 1.0) > 1e-12:
-            probs = tempered_policy(probs, T)
+        if cfg.train.sample_from_visits:
+            temp_plies = int(cfg.train.move_temperature_plies)
+            T = (
+                max(float(cfg.train.move_temperature), 1e-3)
+                if (temp_plies > 0 and state.move_count < temp_plies)
+                else 0.5
+            )
+            visits = np.asarray(result.visits, dtype=np.float64)
+            pos = visits > 0.0
+            if bool(np.any(pos)):
+                probs = np.zeros_like(visits)
+                lv = np.log(visits[pos]) / T
+                lv -= np.max(lv)
+                w = np.exp(lv)
+                probs[pos] = w / np.sum(w)
+            else:
+                probs = improved.astype(np.float64)
+                probs /= probs.sum()
+        else:
+            probs = improved.astype(np.float64)
+            probs = probs / probs.sum()
+            T = float(cfg.train.move_temperature)
+            temp_plies = int(cfg.train.move_temperature_plies)
+            if temp_plies > 0 and state.move_count < temp_plies and abs(T - 1.0) > 1e-12:
+                probs = tempered_policy(probs, T)
         choice = np.random.choice(len(result.moves), p=probs)
         move = result.moves[choice]
     else:
@@ -695,6 +749,7 @@ def _native_actor_config(cfg: Config, simulations: int, add_noise: bool,
         "draw_contempt": cfg.mcts.draw_contempt,
         "draw_penalty": cfg.train.draw_penalty,
         "value_target": cfg.train.value_target,
+        "policy_target": _validate_policy_target(cfg.train.policy_target),
         "value_q_ratio": cfg.train.value_q_ratio,
         "resign_threshold": cfg.train.resign_threshold,
         "resign_plies": cfg.train.resign_plies,
@@ -1202,7 +1257,8 @@ def play_games_batched_native(
 
             terminal_started = time.perf_counter() if profile is not None else 0.0
             is_terminal = (
-                state.board.is_game_over(claim_draw=cfg.mcts.claim_draw)
+                mcts_outcome(state.board, claim_draw=cfg.mcts.claim_draw, in_search_tree=False)
+                is not None
                 or state.move_count >= cfg.train.max_game_moves
             )
             if profile is not None:
@@ -1310,16 +1366,31 @@ def play_games_batched_native(
                         round(100 * batch_size / max(1, concurrency)),
                     )
                 evaluate_started = time.perf_counter() if profile is not None else 0.0
+                use_wdl = bool(getattr(evaluator, "has_wdl", False))
                 use_legal = (
-                    hasattr(evaluator, "evaluate_legal")
+                    (
+                        hasattr(evaluator, "evaluate_legal_wdl")
+                        if use_wdl
+                        else hasattr(evaluator, "evaluate_legal")
+                    )
                     and all(
                         hasattr(state.session, "pending_legal_indices")
-                        and hasattr(state.session, "apply_eval_legal")
+                        and hasattr(
+                            state.session,
+                            "apply_eval_legal_wdl" if use_wdl else "apply_eval_legal",
+                        )
                         for state, _ in nonempty
                     )
                 )
+                use_wdl_planes = (
+                    use_wdl
+                    and not use_legal
+                    and callable(getattr(evaluator, "evaluate_planes_wdl", None))
+                    and all(hasattr(state.session, "apply_eval_wdl") for state, _ in nonempty)
+                )
                 legal_indices: np.ndarray | None = None
                 legal_offsets: np.ndarray | None = None
+                wdl_batch: np.ndarray | None = None
                 if use_legal:
                     legal_parts = [
                         np.asarray(state.session.pending_legal_indices(), dtype=np.int32)
@@ -1336,9 +1407,16 @@ def play_games_batched_native(
                         if legal_parts
                         else np.empty(0, dtype=np.int32)
                     )
-                    legal_logits, values_batch = evaluator.evaluate_legal(
-                        planes, legal_indices, legal_offsets
-                    )
+                    if use_wdl:
+                        legal_logits, wdl_batch = evaluator.evaluate_legal_wdl(
+                            planes, legal_indices, legal_offsets
+                        )
+                    else:
+                        legal_logits, values_batch = evaluator.evaluate_legal(
+                            planes, legal_indices, legal_offsets
+                        )
+                elif use_wdl_planes:
+                    logits_batch, wdl_batch = evaluator.evaluate_planes_wdl(planes)
                 else:
                     logits_batch, values_batch = evaluator.evaluate_planes(planes)
                 if profile is not None:
@@ -1353,8 +1431,22 @@ def play_games_batched_native(
                         assert legal_offsets is not None
                         start = int(legal_offsets[row])
                         end = int(legal_offsets[row + 1])
-                        state.session.apply_eval_legal(
-                            legal_logits[start:end], float(values_batch[row])
+                        if use_wdl:
+                            assert wdl_batch is not None
+                            state.session.apply_eval_legal_wdl(
+                                legal_logits[start:end],
+                                float(wdl_batch[row, 0]),
+                                float(wdl_batch[row, 1]),
+                                float(wdl_batch[row, 2]),
+                            )
+                        else:
+                            state.session.apply_eval_legal(
+                                legal_logits[start:end], float(values_batch[row])
+                            )
+                    elif use_wdl_planes:
+                        assert wdl_batch is not None
+                        state.session.apply_eval_wdl(
+                            logits_batch[offset:offset + n], wdl_batch[offset:offset + n]
                         )
                     else:
                         state.session.apply_eval(
@@ -1549,6 +1641,7 @@ def _config_to_dict(cfg: Config) -> dict:
             "tb_max_pieces": cfg.train.tb_max_pieces,
             "draw_penalty": cfg.train.draw_penalty,
             "value_target": cfg.train.value_target,
+            "policy_target": _validate_policy_target(cfg.train.policy_target),
             "value_q_ratio": cfg.train.value_q_ratio,
             "resign_threshold": cfg.train.resign_threshold,
             "resign_plies": cfg.train.resign_plies,

@@ -134,6 +134,10 @@ class TrainConfig:
     # adding any human book or disturbing plies >= 1 / stored clean_priors).
     opening_root_policy_temp: float = 1.0
     opening_root_policy_plies: int = 0
+    # Policy training target recorded into self-play shards:
+    # "gumbel" = Gumbel min-max improved_policy (legacy default);
+    # "visits" = AlphaZero/Lc0 normalized root visit counts N / sum(N) (no min-max Q stretch, 0-visit = 0).
+    policy_target: str = "gumbel"
 
 
 @dataclass

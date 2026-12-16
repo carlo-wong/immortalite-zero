@@ -20,10 +20,10 @@ from engine.config import Config
 
 class UCIEngine:
     def __init__(self, checkpoint: str | None):
-        self.cfg = Config()
         self.checkpoint = checkpoint
         self.board = chess.Board()
-        self.analyzer = Analyzer(checkpoint, self.cfg)
+        self.analyzer = Analyzer(checkpoint, None)
+        self.cfg = getattr(self.analyzer, "cfg", None) or Config()
         self.multipv = 1
 
     def run(self) -> None:

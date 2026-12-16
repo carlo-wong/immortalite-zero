@@ -34,7 +34,7 @@ from studio_sleep import SLEEP_STUDIO, maybe_stop_studio
 STOP_INTERVAL = 20  # stop after completing iters 160, 180, 200, …
 
 TRAIN = {
-    # v2.4-wdl-football: 10x128 SE-ResNet + 8x8x73 conv policy + GAP + primary 3-class WDL head.
+    # v2.4.5-zero-sum-visits: 10x128 SE-ResNet + 8x8x73 conv policy + GAP + primary 3-class WDL head.
     "blocks": 10,
     "filters": 128,
     "se_channels": 32,
@@ -44,11 +44,11 @@ TRAIN = {
     "sims": 200,
     "fast_sims": 0,
     "full_search_prob": 1.0,
-    "reuse_tree": False,  # off: reused N/Q corrupts Dirichlet + Gumbel sigma
+    "reuse_tree": False,  # off: reused N/Q corrupts Dirichlet + root visits
     "fpu_reduction": 0.25,  # relative FPU: clamp(parent_utility - 0.25, -1, 1)
     "c_puct": 1.25,  # matched in self-play and gates
     "root_policy_temp": 1.25,  # gentle root prior softening during noisy self-play
-    "opening_root_policy_temp": 1.0,  # disabled at iter 61 (2.5@1 broke 1.c4 crowding in 21-60, then caused 1.b3/1.e3 drift in 61-80)
+    "opening_root_policy_temp": 1.0,  # disabled (random_opening_probability=0.30 gives clean uniform ply-1 coverage)
     "opening_root_policy_plies": 0,
     "dirichlet_alpha": 0.30,
     "dirichlet_epsilon": 0.25,
@@ -57,12 +57,13 @@ TRAIN = {
     "train_steps": 500,  # ~5.3x sample reuse on ~18k uniform-200-sim samples/iter
     "concurrency": 160,
     "selfplay_workers": 1,  # in-process 2-batch CUDA ping-pong (zero IPC, overlaps CPU MCTS + GPU)
-    "replay_buffer": 150_000,
-    "replay_window": 150_000,
-    # Exact Football 3-1-0 MaxN search contempt (W - L - D/3 for both sides in search only;
-    # training labels, gates, and analysis stay pure zero-sum WDL).
-    "draw_penalty": 1 / 3,
-    "football_contempt": True,
+    "replay_buffer": 200_000,  # ~11 iters (~1,760 games) prevents fast opening drift
+    "replay_window": 200_000,
+    # Pure zero-sum search & training (AlphaZero / Lc0 v0.30+ standard; draw contempt is inference-only).
+    "draw_penalty": 0.0,
+    "football_contempt": False,
+    # AlphaZero normalized root visit counts N / sum(N) (no min-max Q stretch or 0-visit optimism leak).
+    "policy_target": "visits",
     # Primary 3-class WDL head trained on 50/50 blend of searched root WDL and true outcome z_wdl.
     "value_target": "wdl_q_z",
     "value_q_ratio": 0.5,
@@ -90,7 +91,7 @@ TRAIN = {
     "move_temperature": 1.0,
     "move_temperature_plies": 16,
     "random_opening_plies": 1,
-    "random_opening_probability": 0.15,
+    "random_opening_probability": 0.30,  # zero-knowledge uniform ply-1 coverage across all 20 legal moves (excluded from ply-0 policy)
 }
 RESIGN_THRESHOLD = -0.90
 RESIGN_PLIES = 3
@@ -225,6 +226,7 @@ def build_train_cmd(
         "--draw-penalty", str(train_cfg["draw_penalty"]),
         "--football-contempt" if train_cfg.get("football_contempt", False) else "--no-football-contempt",
         "--value-target", str(train_cfg["value_target"]),
+        "--policy-target", str(train_cfg["policy_target"]),
         "--value-q-ratio", str(train_cfg["value_q_ratio"]),
         "--value-coef", str(train_cfg["value_coef"]),
         "--policy-surprise-data-weight", str(train_cfg["policy_surprise_data_weight"]),

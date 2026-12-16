@@ -2365,6 +2365,10 @@ def main() -> None:
         help="self-play value labels: outcome, per-ply MCTS root Q, soft Q+Z, or soft WDL Q+Z blend",
     )
     parser.add_argument(
+        "--policy-target", choices=("gumbel", "visits"), default=None,
+        help="self-play policy targets: gumbel (min-max improved_policy) or visits (AlphaZero N / sum N)",
+    )
+    parser.add_argument(
         "--football-contempt",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -2619,6 +2623,8 @@ def main() -> None:
         cfg.train.draw_penalty = args.draw_penalty
     if args.value_target is not None:
         cfg.train.value_target = args.value_target
+    if args.policy_target is not None:
+        cfg.train.policy_target = args.policy_target
     if args.football_contempt is not None:
         cfg.mcts.football_contempt = bool(args.football_contempt)
     if args.root_policy_temp is not None:
@@ -2770,6 +2776,7 @@ def main() -> None:
         f"sample_from_visits={int(cfg.train.sample_from_visits)} "
         f"exploration_moves={cfg.train.exploration_moves} "
         f"value_target={cfg.train.value_target} "
+        f"policy_target={cfg.train.policy_target} "
         f"value_q_ratio={cfg.train.value_q_ratio:.3f} "
         f"value_coef={cfg.train.value_coef:.3f} "
         f"wdl_head={int(cfg.net.wdl_head)} "

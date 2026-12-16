@@ -26,6 +26,7 @@ from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from engine._python_mcts import mcts_outcome
 from engine.analyze import Analyzer
 from engine.encoding import ENCODING_VERSION
 from engine._env import env_get
@@ -157,7 +158,10 @@ def analyze(req: AnalyzeRequest) -> dict:
         "best_move": analysis.best_move,
         "lines": analysis.lines,
         "elapsed_ms": elapsed_ms,
-        "game_over": board.is_game_over(claim_draw=_cfg.mcts.claim_draw),
+        "game_over": (
+            mcts_outcome(board, claim_draw=_cfg.mcts.claim_draw, in_search_tree=False)
+            is not None
+        ),
         "simulations": sims,
         "depth": sims,
     }

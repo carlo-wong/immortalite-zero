@@ -272,6 +272,15 @@ def test_fastapi_server_validation() -> None:
     for key in ("fen", "eval_cp", "win_prob", "best_move", "lines"):
         assert key in body
 
+    hm99 = client.post(
+        "/analyze",
+        json={"fen": "k7/6Q1/1K6/8/8/8/8/8 w - - 99 80", "simulations": 4},
+    )
+    assert hm99.status_code == 200
+    hm99_body = hm99.json()
+    assert hm99_body["game_over"] is False
+    assert hm99_body["best_move"] is not None
+
 
 def test_lightning_run_train_and_gate_imports_and_flags(tmp_path: Path) -> None:
     root = Path(__file__).resolve().parents[1]

@@ -788,3 +788,150 @@ def test_opening_root_policy_temp_ply0_only_cpp_and_python() -> None:
     assert py_ply1_c5 >= 14, f"ply 1 must NOT use opening_root_policy_temp, got c7c5={py_ply1_c5}/16"
 
 
+def test_policy_target_visits_native_python_parity_and_validation() -> None:
+    """policy_target='visits' records exact normalized N / sum(N) in C++ and Python,
+    assigns exact 0.0 to unvisited moves, round-trips through worker config, and rejects invalid values."""
+    import json
+    import re
+
+    from engine import _native
+    from engine.selfplay import (
+        _config_from_dict,
+        _config_to_dict,
+        _native_actor_config,
+        play_game_gen,
+        play_games_batched_native_actors,
+    )
+
+    start = chess.Board()
+    # Strong prior on e2e4 with small Q spread across children; low sim count leaves most moves unvisited.
+    ev = _ConstantWdlEvaluator(
+        board_wdl=[(start, (0.55, 0.25, 0.20))],
+        default_wdl=(0.45, 0.25, 0.30),
+        preferred_moves=[(start, "e2e4")],
+        preferred_logit=5.0,
+    )
+
+    def _make_cfg(policy_target: str) -> Config:
+        cfg = Config()
+        cfg.net = NetConfig(blocks=1, filters=8, wdl_head=True)
+        cfg.mcts = MCTSConfig(
+            simulations=8,
+            c_puct=1.25,
+            dirichlet_epsilon=0.0,
+            root_policy_temp=1.0,
+            football_contempt=False,
+            draw_contempt=0.0,
+        )
+        cfg.train.draw_penalty = 0.0
+        cfg.train.value_target = "wdl_q_z"
+        cfg.train.policy_target = policy_target
+        cfg.train.sample_from_visits = True
+        cfg.train.exploration_moves = 0
+        cfg.train.max_game_moves = 1
+        cfg.train.resign_plies = 0
+        return cfg
+
+    # 1. Worker config round-trip preserves policy_target.
+    cfg_visits = _make_cfg("visits")
+    rt = _config_from_dict(_config_to_dict(cfg_visits))
+    assert rt.train.policy_target == "visits"
+
+    # 2. Exact C++ vs Python parity on ply-0 target policy for policy_target='visits'.
+    native_games = play_games_batched_native_actors(
+        ev, cfg_visits, simulations=8, num_games=1, concurrency=1, add_noise=False, exploration_moves=0
+    )
+    assert len(native_games) == 1 and len(native_games[0].samples) == 1
+    nat_pol = native_games[0].samples[0].policy.astype(np.float64)
+
+    gen = play_game_gen(cfg_visits, simulations=8, add_noise=False, exploration_moves=0)
+    req = next(gen)
+    while True:
+        logits, wdl = ev.evaluate_wdl(req.board)
+        try:
+            req = gen.send((logits, wdl))
+        except StopIteration as stop:
+            py_game = stop.value
+            break
+    assert len(py_game.samples) == 1
+    py_pol = py_game.samples[0].policy.astype(np.float64)
+
+    # Exact parity + sum == 1 + unvisited moves strictly 0.0 (20 legal moves, only 8 sims -> >=12 zeros).
+    np.testing.assert_allclose(nat_pol, py_pol, atol=1e-3)
+    assert nat_pol.sum() == pytest.approx(1.0, abs=2e-3)
+    assert int((nat_pol > 0.0).sum()) <= 8
+    # Every non-zero entry must be a clean multiple of 1/8 (since N_total == 8).
+    nz = nat_pol[nat_pol > 0.0]
+    np.testing.assert_allclose(nz * 8.0, np.round(nz * 8.0), atol=2e-2)
+
+    # Contrast against gumbel: gumbel gives non-zero mass to all 20 legal moves (unvisited leak).
+    cfg_gumbel = _make_cfg("gumbel")
+    gumbel_games = play_games_batched_native_actors(
+        ev, cfg_gumbel, simulations=8, num_games=1, concurrency=1, add_noise=False, exploration_moves=0
+    )
+    gumbel_pol = gumbel_games[0].samples[0].policy.astype(np.float64)
+    assert int((gumbel_pol > 0.0).sum()) == len(list(start.legal_moves))
+
+    # 3. Invalid policy_target rejected by Python helper and C++ bindings.
+    cfg_bad = _make_cfg("bogus")
+    with pytest.raises(ValueError, match="policy_target"):
+        _native_actor_config(cfg_bad, 8, False, 0)
+    with pytest.raises(ValueError, match="policy_target"):
+        _native.GameActorBatch(1, {"policy_target": "bogus"}, {}, 0)
+
+    # 4. Colab & Lightning recipes stay in sync on v2.4.5 zero-sum visits settings & version banner.
+    root = Path(__file__).resolve().parents[1]
+    nb = json.loads((root / "colab" / "train.ipynb").read_text(encoding="utf-8"))
+    banner = "".join(nb["cells"][0].get("source", []))
+    colab = ["".join(c.get("source", [])) for c in nb["cells"] if "TRAIN = {" in "".join(c.get("source", []))][0]
+    m_banner = re.search(r"Notebook version:\*\*\s*`([^`]+)`", banner)
+    m_cell5 = re.search(r"NOTEBOOK_VERSION\s*=\s*'([^']+)'", colab)
+    assert m_banner and m_cell5 and m_banner.group(1) == m_cell5.group(1) == "v2.4.5-zero-sum-visits"
+    lightning = (root / "lightning-ai" / "run_train.py").read_text(encoding="utf-8")
+    assert "'policy_target': 'visits'" in colab
+    assert '"policy_target": "visits"' in lightning
+    assert "--policy-target {TRAIN['policy_target']}" in colab
+    assert '"--policy-target", str(train_cfg["policy_target"])' in lightning
+    assert "'draw_penalty': 0.0" in colab and '"draw_penalty": 0.0' in lightning
+    assert "'football_contempt': False" in colab and '"football_contempt": False' in lightning
+
+
+def test_native_session_selfplay_matches_actor_wdl_and_visits() -> None:
+    """play_games_batched_native must use WDL eval and match GameActorBatch under wdl_q_z + visits."""
+    from engine.selfplay import play_games_batched_native
+
+    cfg = Config()
+    cfg.net = NetConfig(blocks=1, filters=16, se_channels=4, policy_head="conv", value_head="gap", wdl_head=True)
+    cfg.mcts = MCTSConfig(simulations=8, dirichlet_epsilon=0.0, draw_contempt=0.0, football_contempt=False)
+    cfg.train.value_target = "wdl_q_z"
+    cfg.train.policy_target = "visits"
+    cfg.train.sample_from_visits = True
+    cfg.train.max_game_moves = 6
+    cfg.train.draw_penalty = 0.0
+    cfg.train.resign_plies = 0
+    cfg.train.tb_max_pieces = 0
+
+    torch.manual_seed(17)
+    net = ChessNet(cfg.net).eval()
+    ev = NetEvaluator(net, device="cpu")
+
+    actor_game = play_games_batched_native_actors(
+        ev, cfg, simulations=8, num_games=1, concurrency=1, add_noise=False, exploration_moves=0
+    )[0]
+    session_game = play_games_batched_native(
+        ev, cfg, simulations=8, num_games=1, concurrency=1, add_noise=False, exploration_moves=0
+    )[0]
+
+    assert actor_game.moves == session_game.moves
+    assert len(actor_game.samples) == len(session_game.samples) == 6
+    for s_actor, s_sess in zip(actor_game.samples, session_game.samples):
+        assert s_actor.root_wdl is not None and s_sess.root_wdl is not None
+        assert s_sess.root_wdl[1] > 0.0  # proves WDL head was used, not scalar fallback (D == 0)
+        np.testing.assert_allclose(s_actor.root_wdl, s_sess.root_wdl, atol=1e-5)
+        np.testing.assert_allclose(s_actor.wdl_probs, s_sess.wdl_probs, atol=1e-5)
+        np.testing.assert_allclose(s_actor.policy, s_sess.policy, atol=1e-4)
+        assert s_actor.value == pytest.approx(s_sess.value, abs=1e-5)
+
+
+
+

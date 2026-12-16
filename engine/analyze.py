@@ -12,6 +12,7 @@ import chess
 import numpy as np
 import torch
 
+from ._python_mcts import mcts_outcome
 from .config import Config, NetConfig
 from .encoding import ENCODING_VERSION, legal_move_indices
 from .mcts import MCTS, SearchResult
@@ -147,11 +148,13 @@ class Analyzer:
         if not explicit_cfg and self.checkpoint_meta["generation"] == "v2":
             self.cfg.mcts.c_puct = 1.25
             self.cfg.mcts.fpu_reduction = 0.25
+            self.cfg.mcts.draw_contempt = 0.0
+            self.cfg.mcts.football_contempt = False
         self.mcts = MCTS(self.evaluator, self.cfg.mcts)
 
     def analyze(self, board: chess.Board, multipv: int = 5,
                 simulations: int | None = None, pv_len: int = 8) -> Analysis:
-        if board.is_game_over(claim_draw=self.cfg.mcts.claim_draw):
+        if mcts_outcome(board, claim_draw=self.cfg.mcts.claim_draw, in_search_tree=False) is not None:
             tv = self.mcts._terminal_value(board)
             return Analysis(board.fen(), value_to_cp(tv), (tv + 1.0) / 2.0, None, [])
 
@@ -217,7 +220,7 @@ class Analyzer:
             b.push(m)
         claim_draw = self.cfg.mcts.claim_draw
         while len(pv) < max_len:
-            if b.is_game_over(claim_draw=claim_draw):
+            if mcts_outcome(b, claim_draw=claim_draw, in_search_tree=False) is not None:
                 break
             mapping = legal_move_indices(b)
             if not mapping:

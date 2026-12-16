@@ -361,13 +361,37 @@ def test_analyzer_v2_applies_v2_mcts_defaults_and_metadata(tmp_path: Path) -> No
     ckpt_path = str(tmp_path / "latest.pt")
     save_checkpoint(net, cfg, ckpt_path, iteration=20)
 
-    # Default Analyzer applies v2 MCTS search parameters (c_puct=1.25, fpu_reduction=0.25).
+    # Default Analyzer applies v2 MCTS search parameters (c_puct=1.25, fpu_reduction=0.25, zero contempt).
     analyzer = Analyzer(ckpt_path, device="cpu")
     assert analyzer.checkpoint_meta["generation"] == "v2"
     assert analyzer.checkpoint_meta["iteration"] == 20
     assert analyzer.checkpoint_meta["arch"] == "2x16 SE-Conv-GAP"
     assert analyzer.cfg.mcts.c_puct == pytest.approx(1.25)
     assert analyzer.cfg.mcts.fpu_reduction == pytest.approx(0.25)
+    assert analyzer.cfg.mcts.draw_contempt == pytest.approx(0.0)
+    assert analyzer.cfg.mcts.football_contempt is False
+
+    # UCIEngine inherits v2 MCTS defaults from Analyzer and propagates setoption mutations.
+    from uci.uci_engine import UCIEngine
+    uci = UCIEngine(ckpt_path)
+    assert uci.analyzer.cfg.mcts.c_puct == pytest.approx(1.25)
+    assert uci.analyzer.cfg.mcts.fpu_reduction == pytest.approx(0.25)
+    assert uci.analyzer.cfg.mcts.draw_contempt == pytest.approx(0.0)
+    assert uci.analyzer.cfg.mcts.football_contempt is False
+    uci._set_option("setoption name Simulations value 42")
+    assert uci.analyzer.cfg.mcts.simulations == 42
+
+    # halfmove_clock=99 with forced mate-in-1 must NOT be prematurely declared game over
+    # by python-chess's 1-move look-ahead claim_draw check; halfmove_clock=100 IS a 50-move draw.
+    hm99_mate1 = chess.Board("k7/6Q1/1K6/8/8/8/8/8 w - - 99 80")
+    assert hm99_mate1.is_game_over(claim_draw=True)
+    res_hm99 = analyzer.analyze(hm99_mate1, simulations=16)
+    assert res_hm99.best_move is not None
+    assert res_hm99.lines
+    hm100_draw = chess.Board("k7/6Q1/1K6/8/8/8/8/8 w - - 100 80")
+    res_hm100 = analyzer.analyze(hm100_draw, simulations=16)
+    assert res_hm100.best_move is None
+    assert res_hm100.lines == []
 
     # Explicit cfg overrides are preserved.
     custom = Config()

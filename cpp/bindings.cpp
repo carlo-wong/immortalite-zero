@@ -572,7 +572,14 @@ class PyGameActorBatch {
     auto get_b = [&](const char* key, bool& value) { if (d.contains(key)) value = d[key].cast<bool>(); };
     get_i("simulations", cfg.simulations); get_i("max_game_moves", cfg.max_game_moves);
     get_b("claim_draw", cfg.claim_draw); get_f("draw_contempt", cfg.draw_contempt);
-    get_f("draw_penalty", cfg.draw_penalty); if (d.contains("value_target")) cfg.value_target = d["value_target"].cast<std::string>();
+    get_f("draw_penalty", cfg.draw_penalty);
+    if (d.contains("value_target")) cfg.value_target = d["value_target"].cast<std::string>();
+    if (d.contains("policy_target")) {
+      cfg.policy_target = d["policy_target"].cast<std::string>();
+      if (cfg.policy_target != "gumbel" && cfg.policy_target != "visits") {
+        throw std::invalid_argument("policy_target must be 'gumbel' or 'visits'");
+      }
+    }
     get_f("value_q_ratio", cfg.value_q_ratio);
     get_f("resign_threshold", cfg.resign_threshold); get_i("resign_plies", cfg.resign_plies);
     get_i("resign_min_moves", cfg.resign_min_moves); get_f("move_temperature", cfg.move_temperature);
