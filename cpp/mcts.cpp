@@ -10,6 +10,7 @@
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <tuple>
 
 namespace immortalite {
 namespace {
@@ -268,28 +269,48 @@ std::pair<int, MctsSession::Node*> MctsSession::select_child(Node& node, Color n
   const double fpu_q =
       use_fpu ? std::clamp(parent_eval_u - static_cast<double>(cfg_.fpu_reduction), -1.0, 1.0)
               : 0.0;
-  double best = -std::numeric_limits<double>::infinity();
-  int best_idx = -1;
-  Node* best_child = nullptr;
-  for (auto& [idx, child] : node.children) {
+  const bool restrict_mates = cfg_.sticky_checkmates && node.has_mate_child;
+  auto score_child = [&](Node& child) {
     double q = fpu_q;
-    if (child->N > 0) {
-      const double inv_n = 1.0 / static_cast<double>(child->N);
+    if (child.N > 0) {
+      const double inv_n = 1.0 / static_cast<double>(child.N);
       // Child stores WDL in child STM POV -> swap W and L for parent POV.
-      const double p_w = child->W_l * inv_n;
-      const double p_d = child->W_d * inv_n;
-      const double p_l = child->W_w * inv_n;
+      const double p_w = child.W_l * inv_n;
+      const double p_d = child.W_d * inv_n;
+      const double p_l = child.W_w * inv_n;
       q = wdl_utility(p_w, p_d, p_l, node_turn);
     }
-    const double u = c_puct * static_cast<double>(child->prior) * sqrt_n /
-                     (1.0 + static_cast<double>(child->N));
-    const double score = q + u;
-    if (score > best) {
-      best = score;
-      best_idx = idx;
-      best_child = child.get();
+    const double u = c_puct * static_cast<double>(child.prior) * sqrt_n /
+                     (1.0 + static_cast<double>(child.N));
+    return q + u;
+  };
+  auto pick_best = [&](bool mates_only) {
+    double best = -std::numeric_limits<double>::infinity();
+    int best_idx = -1;
+    Node* best_child = nullptr;
+    bool found = false;
+    for (auto& [idx, child] : node.children) {
+      if (mates_only &&
+          !(child->terminal_checked && child->is_terminal && !child->is_draw_terminal &&
+            child->terminal_l > 0.5)) {
+        continue;
+      }
+      found = true;
+      const double score = score_child(*child);
+      if (score > best) {
+        best = score;
+        best_idx = idx;
+        best_child = child.get();
+      }
     }
+    return std::tuple<bool, int, Node*>{found, best_idx, best_child};
+  };
+  if (restrict_mates) {
+    auto [found, best_idx, best_child] = pick_best(true);
+    if (found && best_child != nullptr) return {best_idx, best_child};
   }
+  auto [found, best_idx, best_child] = pick_best(false);
+  (void)found;
   return {best_idx, best_child};
 }
 
@@ -461,6 +482,10 @@ void MctsSession::select_to_leaf() {
     auto te = terminal_eval(*node, path_board_, true);
     is_terminal = te.first;
     terminal_wdl = te.second;
+    if (is_terminal && cfg_.sticky_checkmates && !node->is_draw_terminal &&
+        node->terminal_l > 0.5 && path_.size() >= 2) {
+      path_[path_.size() - 2]->has_mate_child = true;
+    }
   }
 
   if (is_terminal) {
@@ -496,7 +521,7 @@ void MctsSession::apply_eval(const float* logits, const float* values, int n) {
     throw std::invalid_argument("apply_eval requires n>=1");
   }
   ++steps_;
-  const auto wdl = scalar_to_wdl(static_cast<double>(values[0]));
+  auto wdl = scalar_to_wdl(static_cast<double>(values[0]));
 
   if (need_root_eval_) {
     root_wdl_ = wdl;
@@ -537,7 +562,7 @@ void MctsSession::apply_eval_wdl(const float* logits, const float* wdl_ptr, int 
     throw std::invalid_argument("apply_eval_wdl requires n>=1");
   }
   ++steps_;
-  const auto wdl = normalize_wdl(
+  auto wdl = normalize_wdl(
       static_cast<double>(wdl_ptr[0]),
       static_cast<double>(wdl_ptr[1]),
       static_cast<double>(wdl_ptr[2]));
@@ -583,7 +608,7 @@ void MctsSession::apply_eval_legal(const float* legal_logits, int legal_count, f
     throw std::invalid_argument("legal logits must match pending legal move count");
   }
   ++steps_;
-  const auto wdl = scalar_to_wdl(static_cast<double>(value));
+  auto wdl = scalar_to_wdl(static_cast<double>(value));
 
   if (need_root_eval_) {
     root_wdl_ = wdl;
@@ -625,7 +650,7 @@ void MctsSession::apply_eval_legal_wdl(const float* legal_logits, int legal_coun
     throw std::invalid_argument("legal logits must match pending legal move count");
   }
   ++steps_;
-  const auto wdl = normalize_wdl(
+  auto wdl = normalize_wdl(
       static_cast<double>(w_in), static_cast<double>(d_in), static_cast<double>(l_in));
 
   if (need_root_eval_) {

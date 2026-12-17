@@ -134,6 +134,7 @@ class _NativeMCTSAdapter:
             "root_policy_temp": self.cfg.root_policy_temp,
             "claim_draw": self.cfg.claim_draw,
             "fpu_reduction": self.cfg.fpu_reduction,
+            "sticky_checkmates": bool(self.cfg.sticky_checkmates),
         }
 
     def run(self, board: chess.Board, simulations: int | None = None,

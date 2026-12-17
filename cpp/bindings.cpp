@@ -51,6 +51,7 @@ immortalite::MctsConfig config_from_dict(const py::dict& d) {
   get_f("root_policy_temp", cfg.root_policy_temp);
   get_b("claim_draw", cfg.claim_draw);
   get_f("fpu_reduction", cfg.fpu_reduction);
+  get_b("sticky_checkmates", cfg.sticky_checkmates);
   return cfg;
 }
 

@@ -35,6 +35,7 @@ GATE_OPENINGS = "masters"  # "masters" | "none" | path to TSV
 DRAW_PENALTY = 0.0
 C_PUCT = 1.25
 FPU_REDUCTION = 0.25
+STICKY_CHECKMATES = True
 
 
 def _resolve_checkpoint(ckpt_dir: str, ref: int | str) -> tuple[str, str]:
@@ -67,6 +68,7 @@ def run_gate_match(
     draw_penalty: float = DRAW_PENALTY,
     c_puct: float = C_PUCT,
     fpu_reduction: float = FPU_REDUCTION,
+    sticky_checkmates: bool = STICKY_CHECKMATES,
 ) -> dict[str, Any]:
     """Run A vs B gate and append to metrics_gates.csv. Returns play_match metrics."""
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -100,6 +102,7 @@ def run_gate_match(
     cfg = Config()
     cfg.mcts.c_puct = c_puct
     cfg.mcts.fpu_reduction = fpu_reduction
+    cfg.mcts.sticky_checkmates = bool(sticky_checkmates)
     cfg.train.draw_penalty = draw_penalty
     cfg.train.syzygy_path = paths.tb_dir
     cfg.train.checkpoint_dir = paths.ckpt_dir

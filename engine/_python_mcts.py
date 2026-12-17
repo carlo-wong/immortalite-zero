@@ -80,7 +80,8 @@ class _Node:
     __slots__ = (
         "prior", "children", "N", "W", "W_w", "W_d", "W_l",
         "eval_value", "eval_w", "eval_d", "eval_l",
-        "terminal_checked", "is_terminal", "terminal_wdl", "move",
+        "terminal_checked", "is_terminal", "is_draw_terminal", "terminal_wdl", "move",
+        "has_mate_child",
     )
 
     def __init__(self, prior: float, move: chess.Move | None = None):
@@ -98,7 +99,9 @@ class _Node:
         self.eval_l = 0.5
         self.terminal_checked = False
         self.is_terminal = False
+        self.is_draw_terminal = False
         self.terminal_wdl: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self.has_mate_child = False
 
     @property
     def Q(self) -> float:
@@ -242,6 +245,15 @@ class PythonMCTS:
             node.children[i] = _Node(float(p), move=mapping[i])
         return clean_map
 
+    @staticmethod
+    def _is_proven_m1_child(child: _Node) -> bool:
+        return bool(
+            child.terminal_checked
+            and child.is_terminal
+            and not child.is_draw_terminal
+            and child.terminal_wdl[2] > 0.5
+        )
+
     def search_gen(
         self,
         board: chess.Board,
@@ -291,6 +303,14 @@ class PythonMCTS:
                 is_terminal, terminal_wdl = self._terminal_eval(
                     node, board, in_search_tree=True
                 )
+                if (
+                    is_terminal
+                    and self.cfg.sticky_checkmates
+                    and not node.is_draw_terminal
+                    and node.terminal_wdl[2] > 0.5
+                    and len(path) >= 2
+                ):
+                    path[-2].has_mate_child = True
 
             if is_terminal:
                 w, d, l = terminal_wdl
@@ -351,10 +371,9 @@ class PythonMCTS:
             node.eval_w, node.eval_d, node.eval_l, node_turn, root_turn
         )
         fpu_q = max(-1.0, min(1.0, parent_eval_u - fpu_red)) if use_fpu else 0.0
-        best_score = -float("inf")
-        best_idx = None
-        best_child = None
-        for idx, child in node.children.items():
+        restrict_mates = bool(self.cfg.sticky_checkmates and node.has_mate_child)
+
+        def _score_child(child: _Node) -> float:
             child_n = child.N
             if child_n > 0:
                 inv_n = 1.0 / child_n
@@ -365,13 +384,33 @@ class PythonMCTS:
             else:
                 q = fpu_q
             u = c_puct * child.prior * sqrt_n / (1 + child_n)
-            score = q + u
-            if score > best_score:
-                best_score = score
-                best_idx = idx
-                best_child = child
-        assert best_idx is not None and best_child is not None
-        return best_idx, best_child
+            return q + u
+
+        def _pick(mates_only: bool) -> tuple[int, _Node] | None:
+            best_score = -float("inf")
+            best_idx = None
+            best_child = None
+            found = False
+            for idx, child in node.children.items():
+                if mates_only and not self._is_proven_m1_child(child):
+                    continue
+                found = True
+                score = _score_child(child)
+                if score > best_score:
+                    best_score = score
+                    best_idx = idx
+                    best_child = child
+            if found and best_idx is not None and best_child is not None:
+                return best_idx, best_child
+            return None
+
+        if restrict_mates:
+            picked = _pick(True)
+            if picked is not None:
+                return picked
+        picked = _pick(False)
+        assert picked is not None
+        return picked
 
     def _add_dirichlet_noise(self, root: _Node) -> None:
         idxs = list(root.children.keys())
@@ -397,10 +436,13 @@ class PythonMCTS:
             if outcome.termination == chess.Termination.CHECKMATE:
                 stm_won = outcome.winner == board.turn
                 node.terminal_wdl = (1.0, 0.0, 0.0) if stm_won else (0.0, 0.0, 1.0)
+                node.is_draw_terminal = False
             else:
                 node.terminal_wdl = (0.0, 1.0, 0.0)
+                node.is_draw_terminal = True
         else:
             node.terminal_wdl = (0.0, 0.0, 0.0)
+            node.is_draw_terminal = False
         node.terminal_checked = True
         return node.is_terminal, node.terminal_wdl
 

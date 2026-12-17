@@ -117,6 +117,7 @@ def main() -> None:
             draw_penalty=float(TRAIN["draw_penalty"]),
             c_puct=float(TRAIN["c_puct"]),
             fpu_reduction=float(TRAIN["fpu_reduction"]),
+            sticky_checkmates=bool(TRAIN.get("sticky_checkmates", False)),
         )
     finally:
         maybe_stop_studio()

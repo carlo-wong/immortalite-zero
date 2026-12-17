@@ -882,7 +882,7 @@ def test_policy_target_visits_native_python_parity_and_validation() -> None:
     with pytest.raises(ValueError, match="policy_target"):
         _native.GameActorBatch(1, {"policy_target": "bogus"}, {}, 0)
 
-    # 4. Colab & Lightning recipes stay in sync on v2.4.6 root-temp-1 settings & version banner.
+    # 4. Colab & Lightning recipes stay in sync on v2.4.7 zk-temp-sticky-mate settings & version banner.
     root = Path(__file__).resolve().parents[1]
     nb = json.loads((root / "colab" / "train.ipynb").read_text(encoding="utf-8"))
     banner = "".join(nb["cells"][0].get("source", []))
@@ -890,7 +890,7 @@ def test_policy_target_visits_native_python_parity_and_validation() -> None:
     cell8 = "".join(nb["cells"][8].get("source", []))
     m_banner = re.search(r"Notebook version:\*\*\s*`([^`]+)`", banner)
     m_cell5 = re.search(r"NOTEBOOK_VERSION\s*=\s*'([^']+)'", cell5)
-    assert m_banner and m_cell5 and m_banner.group(1) == m_cell5.group(1) == "v2.4.6-root-temp-1"
+    assert m_banner and m_cell5 and m_banner.group(1) == m_cell5.group(1) == "v2.4.7-zk-temp-sticky-mate"
     lightning = (root / "lightning-ai" / "run_train.py").read_text(encoding="utf-8")
     assert "'policy_target': 'visits'" in cell5
     assert '"policy_target": "visits"' in lightning
@@ -898,8 +898,16 @@ def test_policy_target_visits_native_python_parity_and_validation() -> None:
     assert '"--policy-target", str(train_cfg["policy_target"])' in lightning
     assert "'draw_penalty': 0.0" in cell5 and '"draw_penalty": 0.0' in lightning
     assert "'football_contempt': False" in cell5 and '"football_contempt": False' in lightning
+    assert "'sticky_checkmates': True" in cell5 and '"sticky_checkmates": True' in lightning
+    assert "'move_temperature': 1.5" in cell5 and '"move_temperature": 1.5' in lightning
+    assert "'move_temperature_plies': 6" in cell5 and '"move_temperature_plies": 6' in lightning
+    assert "'random_opening_probability': 0.05" in cell5
+    assert '"random_opening_probability": 0.05' in lightning
     assert "'root_policy_temp': 1.0" in cell5
     assert '"root_policy_temp": 1.0' in lightning
+    assert "{sticky_arg}" in cell5
+    assert '"--sticky-checkmates"' in lightning
+    assert "cfg.mcts.sticky_checkmates" in cell8
     assert "save_gate_pgn" in cell8
 
 

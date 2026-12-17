@@ -2460,6 +2460,12 @@ def main() -> None:
         help="exact Football 3-1-0 MaxN search contempt (both sides score W-L-c*D)",
     )
     parser.add_argument(
+        "--sticky-checkmates",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Lc0-style rule-pure sticky mates: proven M1 children capture all PUCT traffic",
+    )
+    parser.add_argument(
         "--root-policy-temp", type=float, default=None,
         help="root prior softmax temperature during noisy self-play (>1 softens priors; default 1.0)",
     )
@@ -2712,6 +2718,8 @@ def main() -> None:
         cfg.train.policy_target = args.policy_target
     if args.football_contempt is not None:
         cfg.mcts.football_contempt = bool(args.football_contempt)
+    if args.sticky_checkmates is not None:
+        cfg.mcts.sticky_checkmates = bool(args.sticky_checkmates)
     if args.root_policy_temp is not None:
         if float(args.root_policy_temp) <= 0.0:
             raise ValueError("--root-policy-temp must be > 0")
@@ -2856,6 +2864,7 @@ def main() -> None:
         f"syzygy_path={cfg.train.syzygy_path or 'off'} "
         f"draw_penalty={cfg.train.draw_penalty:.3f} "
         f"football_contempt={int(cfg.mcts.football_contempt)} "
+        f"sticky_checkmates={int(cfg.mcts.sticky_checkmates)} "
         f"root_policy_temp={cfg.mcts.root_policy_temp:.2f} "
         f"opening_root_policy_temp={cfg.train.opening_root_policy_temp:.2f}@{cfg.train.opening_root_policy_plies} "
         f"sample_from_visits={int(cfg.train.sample_from_visits)} "

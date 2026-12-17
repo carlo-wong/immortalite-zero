@@ -115,6 +115,7 @@ def _mcts_cfg_dict(cfg: Config) -> dict[str, Any]:
         "root_policy_temp": float(cfg.mcts.root_policy_temp),
         "claim_draw": cfg.mcts.claim_draw,
         "fpu_reduction": cfg.mcts.fpu_reduction,
+        "sticky_checkmates": bool(cfg.mcts.sticky_checkmates),
     }
 
 
@@ -1616,6 +1617,7 @@ def _config_to_dict(cfg: Config) -> dict:
             "root_policy_temp": float(cfg.mcts.root_policy_temp),
             "claim_draw": cfg.mcts.claim_draw,
             "fpu_reduction": float(cfg.mcts.fpu_reduction),
+            "sticky_checkmates": bool(cfg.mcts.sticky_checkmates),
         },
         "beauty": {
             "enabled": cfg.beauty.enabled,

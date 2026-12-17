@@ -32,6 +32,10 @@ struct MctsConfig {
   // First-Play Urgency (FPU) reduction for unvisited children.
   // <0 = legacy FPU (0.0); >=0 = clamp(parent_eval - fpu_reduction, -1, 1).
   float fpu_reduction = -1.0f;
+  // Lc0 StickyEndgames (visited-only): once PUCT visits a proven checkmate-winning
+  // child, later selection at that node is restricted to visited proven mates.
+  // No unvisited depth-1 lookahead. Default false keeps oracle parity bit-exact.
+  bool sticky_checkmates = false;
 };
 
 struct MctsResult {
@@ -91,6 +95,7 @@ class MctsSession {
     bool is_terminal = false;
     bool is_draw_terminal = false;
     bool has_draw_terminal = false;
+    bool has_mate_child = false;
     double terminal_w = 0.0;
     double terminal_d = 0.0;
     double terminal_l = 0.0;

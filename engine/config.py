@@ -48,6 +48,10 @@ class MCTSConfig:
     # First-Play Urgency (FPU) reduction for unvisited children.
     # <0 = legacy FPU (0.0); >=0 = clamp(parent_eval - fpu_reduction, -1, 1).
     fpu_reduction: float = -1.0
+    # Lc0 StickyEndgames (visited-only): once PUCT visits a proven checkmate-winning
+    # child, later selection at that node is restricted to visited proven mates.
+    # No unvisited depth-1 lookahead. Default False keeps oracle parity bit-exact.
+    sticky_checkmates: bool = False
 
 
 @dataclass

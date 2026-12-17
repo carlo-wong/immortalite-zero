@@ -34,7 +34,7 @@ from studio_sleep import SLEEP_STUDIO, maybe_stop_studio
 STOP_INTERVAL = 20  # stop after completing iters 160, 180, 200, …
 
 TRAIN = {
-    # v2.4.6-root-temp-1: 10x128 SE-ResNet + 8x8x73 conv policy + GAP + primary 3-class WDL head.
+    # v2.4.7-zk-temp-sticky-mate: 10x128 SE-ResNet + 8x8x73 conv policy + GAP + primary 3-class WDL head.
     "blocks": 10,
     "filters": 128,
     "se_channels": 32,
@@ -48,7 +48,7 @@ TRAIN = {
     "fpu_reduction": 0.25,  # relative FPU: clamp(parent_utility - 0.25, -1, 1)
     "c_puct": 1.25,  # matched in self-play and gates
     "root_policy_temp": 1.0,  # 1.0: pure AlphaZero/Lc0 root prior; 1.25 + visits caused policy-flattening loop
-    "opening_root_policy_temp": 1.0,  # disabled (random_opening_probability=0.30 gives clean uniform ply-1 coverage)
+    "opening_root_policy_temp": 1.0,  # disabled (random_opening_probability=0.05 + move_temperature=1.5@6)
     "opening_root_policy_plies": 0,
     "dirichlet_alpha": 0.30,
     "dirichlet_epsilon": 0.25,
@@ -62,6 +62,7 @@ TRAIN = {
     # Pure zero-sum search & training (AlphaZero / Lc0 v0.30+ standard; draw contempt is inference-only).
     "draw_penalty": 0.0,
     "football_contempt": False,
+    "sticky_checkmates": True,  # Lc0-style rule-pure M1: proven checkmate children capture all visits
     # AlphaZero normalized root visit counts N / sum(N) (no min-max Q stretch or 0-visit optimism leak).
     "policy_target": "visits",
     # Primary 3-class WDL head trained on 50/50 blend of searched root WDL and true outcome z_wdl.
@@ -88,10 +89,10 @@ TRAIN = {
     # Blunder-free opening diversity: sample strictly from root visit counts (0-visit = 0 prob).
     "sample_from_visits": True,
     "exploration_moves": 24,
-    "move_temperature": 1.0,
-    "move_temperature_plies": 16,
+    "move_temperature": 1.5,
+    "move_temperature_plies": 6,
     "random_opening_plies": 1,
-    "random_opening_probability": 0.30,  # zero-knowledge uniform ply-1 coverage across all 20 legal moves (excluded from ply-0 policy)
+    "random_opening_probability": 0.05,  # rare uniform ply-1; early-temp 1.5@6 is the main diversity lever
 }
 RESIGN_THRESHOLD = -0.90
 RESIGN_PLIES = 3
@@ -225,6 +226,7 @@ def build_train_cmd(
         "--dirichlet-epsilon", str(train_cfg["dirichlet_epsilon"]),
         "--draw-penalty", str(train_cfg["draw_penalty"]),
         "--football-contempt" if train_cfg.get("football_contempt", False) else "--no-football-contempt",
+        "--sticky-checkmates" if train_cfg.get("sticky_checkmates", False) else "--no-sticky-checkmates",
         "--value-target", str(train_cfg["value_target"]),
         "--policy-target", str(train_cfg["policy_target"]),
         "--value-q-ratio", str(train_cfg["value_q_ratio"]),

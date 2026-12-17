@@ -150,6 +150,7 @@ class Analyzer:
             self.cfg.mcts.fpu_reduction = 0.25
             self.cfg.mcts.draw_contempt = 0.0
             self.cfg.mcts.football_contempt = False
+            self.cfg.mcts.sticky_checkmates = True
         self.mcts = MCTS(self.evaluator, self.cfg.mcts)
 
     def analyze(self, board: chess.Board, multipv: int = 5,

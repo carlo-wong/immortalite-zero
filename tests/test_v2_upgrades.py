@@ -370,6 +370,7 @@ def test_analyzer_v2_applies_v2_mcts_defaults_and_metadata(tmp_path: Path) -> No
     assert analyzer.cfg.mcts.fpu_reduction == pytest.approx(0.25)
     assert analyzer.cfg.mcts.draw_contempt == pytest.approx(0.0)
     assert analyzer.cfg.mcts.football_contempt is False
+    assert analyzer.cfg.mcts.sticky_checkmates is True
 
     # UCIEngine inherits v2 MCTS defaults from Analyzer and propagates setoption mutations.
     from uci.uci_engine import UCIEngine
@@ -378,6 +379,7 @@ def test_analyzer_v2_applies_v2_mcts_defaults_and_metadata(tmp_path: Path) -> No
     assert uci.analyzer.cfg.mcts.fpu_reduction == pytest.approx(0.25)
     assert uci.analyzer.cfg.mcts.draw_contempt == pytest.approx(0.0)
     assert uci.analyzer.cfg.mcts.football_contempt is False
+    assert uci.analyzer.cfg.mcts.sticky_checkmates is True
     uci._set_option("setoption name Simulations value 42")
     assert uci.analyzer.cfg.mcts.simulations == 42
 
